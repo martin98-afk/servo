@@ -263,8 +263,16 @@ pub trait ImageCache: Sync + Send {
         callback: ImageCacheResponseCallback,
     );
 
-    /// Removes the rasterized image from the image_cache, identified by the id of the SVG
+    /// Removes the rasterized image from the image_cache, identified by the id of the SVG,
+    /// keeping the last successfully rasterized image available as a fallback while the
+    /// updated SVG is being serialized and rasterized.
     fn evict_rasterized_image(&self, svg_id: &Uuid);
+
+    /// Drops the rasterized image and its fallback for an SVG element that left the tree.
+    fn remove_rasterized_image(&self, svg_id: &Uuid);
+
+    /// Returns the last successfully rasterized image for an SVG element, if any.
+    fn fallback_rasterized_vector_image(&self, svg_id: &Uuid) -> Option<RasterImage>;
 
     /// Removes the completed image from the image_cache, identified by url, origin, and cors
     fn evict_completed_image(

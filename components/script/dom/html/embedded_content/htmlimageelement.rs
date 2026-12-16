@@ -69,7 +69,7 @@ use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{BindContext, MoveContext, Node, NodeDamage, NodeTraits, UnbindContext};
 use crate::dom::performance::performanceresourcetiming::InitiatorType;
 use crate::dom::promise::Promise;
-use crate::dom::srcset::SourceSet;
+use crate::dom::srcset::{select_image_source, update_dimension_attribute_source};
 use crate::dom::window::Window;
 use crate::dom::{RootedPromise, TracedPromise};
 use crate::event_loop::document_loader::{LoadBlocker, LoadType};
@@ -123,7 +123,6 @@ pub(crate) struct HTMLImageElement {
     current_request: AtomicRefCell<Box<ImageRequest>>,
     pending_request: DomRefCell<Option<Box<ImageRequest>>>,
     form_owner: MutNullableDom<HTMLFormElement>,
-    source_set: DomRefCell<SourceSet>,
     /// <https://html.spec.whatwg.org/multipage/#concept-img-dimension-attribute-source>
     /// Always non-null after construction.
     dimension_attribute_source: MutNullableDom<Element>,
@@ -207,8 +206,8 @@ impl FetchResponseListener for ImageContext {
         debug!("got {:?} for {:?}", metadata.as_ref().map(|_| ()), self.url);
 
         // Step 14.5 of https://html.spec.whatwg.org/multipage/#img-environment-changes
-        if let Ok(fetch_metadata) = metadata.as_ref() &&
-            let Some(ref content_type) = fetch_metadata.metadata().content_type
+        if let Ok(fetch_metadata) = metadata.as_ref()
+            && let Some(ref content_type) = fetch_metadata.metadata().content_type
         {
             let mime: Mime = content_type.clone().into_inner().into();
             if mime.type_() == mime::MULTIPART && mime.subtype().as_str() == "x-mixed-replace" {
@@ -421,8 +420,8 @@ impl HTMLImageElement {
         // This is the case for an `<input type="image">` where in the shadow
         // tree of that `<input>` element we use an `<img>`
         let node = self.upcast::<Node>();
-        if node.is_in_ua_widget() &&
-            let Some(containing_shadow_root) = node.containing_shadow_root()
+        if node.is_in_ua_widget()
+            && let Some(containing_shadow_root) = node.containing_shadow_root()
         {
             containing_shadow_root
                 .Host()
@@ -793,10 +792,7 @@ impl HTMLImageElement {
     fn update_the_image_data_sync_steps(&self, cx: &mut JSContext) {
         // Step 10. Let selected source and selected pixel density be the URL and pixel density that
         // results from selecting an image source, respectively.
-        let Some((selected_source, selected_pixel_density)) = self
-            .source_set
-            .safe_borrow_mut(cx.no_gc())
-            .select_image_source(cx.no_gc(), self.upcast::<Element>())
+        let Some((selected_source, selected_pixel_density)) = select_image_source(cx.no_gc(), self)
         else {
             // Step 11. If selected source is null, then:
 
@@ -900,9 +896,7 @@ impl HTMLImageElement {
 
         // TODO(https://github.com/whatwg/html/issues/8207): Add spec step once spec is aligned
         // with implementations
-        self.source_set
-            .safe_borrow_mut(cx.no_gc())
-            .update_source_set(cx.no_gc(), self.upcast::<Element>());
+        update_dimension_attribute_source(cx.no_gc(), self);
 
         // Step 2. If the user agent cannot support images, or its support for images has been
         // disabled, then abort the image request for the current request and the pending request,
@@ -923,12 +917,13 @@ impl HTMLImageElement {
         // Step 5. If the element does not use srcset or picture and it has a src attribute
         // specified whose value is not the empty string, then set selected source to the value of
         // the element's src attribute and set selected pixel density to 1.0.
-        let src = self
-            .upcast::<Element>()
-            .get_string_attribute(&local_name!("src"));
-
-        if !self.uses_srcset_or_picture() && !src.is_empty() {
-            selected_source = Some(USVString(String::from(src)));
+        if !self.uses_srcset_or_picture()
+            && let Some(src) = self
+                .upcast::<Element>()
+                .get_attribute_string_ref(&local_name!("src"))
+            && !src.is_empty()
+        {
+            selected_source = Some(USVString(src.value().to_string()));
             selected_pixel_density = Some(1_f64);
         };
 
@@ -1050,10 +1045,7 @@ impl HTMLImageElement {
 
         // Step 3. Let selected source and selected pixel density be the URL and pixel density that
         // results from selecting an image source, respectively.
-        let Some((selected_source, selected_pixel_density)) = self
-            .source_set
-            .safe_borrow_mut(cx.no_gc())
-            .select_image_source(cx.no_gc(), self.upcast::<Element>())
+        let Some((selected_source, selected_pixel_density)) = select_image_source(cx.no_gc(), self)
         else {
             // Step 4. If selected source is null, then return.
             return;
@@ -1070,8 +1062,9 @@ impl HTMLImageElement {
         // There are missing steps for the element's last selected source in specification so let's
         // check the current request's current URL as well.
         // <https://github.com/whatwg/html/issues/5060>
-        same_selected_source = same_selected_source ||
-            self.current_request
+        same_selected_source = same_selected_source
+            || self
+                .current_request
                 .borrow()
                 .source_url
                 .as_ref()
@@ -1163,8 +1156,8 @@ impl HTMLImageElement {
         // Step 2.2. If any of the following are true: this's node document is not fully active; or
         // this's current request's state is broken, then reject promise with an "EncodingError"
         // DOMException.
-        if !self.owner_document().is_fully_active() ||
-            matches!(self.current_request.borrow().state, State::Broken)
+        if !self.owner_document().is_fully_active()
+            || matches!(self.current_request.borrow().state, State::Broken)
         {
             promise.reject_error(cx, Error::Encoding(Some("Image element's owner document is not fully active or image element's request is broken".into())));
         } else if matches!(
@@ -1173,8 +1166,8 @@ impl HTMLImageElement {
         ) {
             // this doesn't follow the spec, but it's been discussed in <https://github.com/whatwg/html/issues/4217>
             promise.resolve_native(cx, &());
-        } else if matches!(self.current_request.borrow().state, State::Unavailable) &&
-            self.current_request.borrow().source_url.is_none()
+        } else if matches!(self.current_request.borrow().state, State::Unavailable)
+            && self.current_request.borrow().source_url.is_none()
         {
             // Note: Despite being not explicitly stated in the specification but if current
             // request's state is unavailable and current URL is empty string (<img> without "src"
@@ -1371,7 +1364,6 @@ impl HTMLImageElement {
             pending_request: DomRefCell::new(None),
             form_owner: Default::default(),
             generation: Default::default(),
-            source_set: DomRefCell::new(SourceSet::new()),
             dimension_attribute_source: Default::default(),
             last_selected_source: DomRefCell::new(None),
             image_decode_promises: DomRefCell::new(vec![]),
@@ -1596,9 +1588,9 @@ pub(crate) enum ImageElementMicrotask {
 impl MicrotaskRunnable for ImageElementMicrotask {
     fn handler(&self, cx: &mut JSContext) {
         let mut realm = match self {
-            &ImageElementMicrotask::UpdateImageData { ref elem, .. } |
-            &ImageElementMicrotask::EnvironmentChanges { ref elem, .. } |
-            &ImageElementMicrotask::Decode { ref elem, .. } => enter_auto_realm(cx, &**elem),
+            &ImageElementMicrotask::UpdateImageData { ref elem, .. }
+            | &ImageElementMicrotask::EnvironmentChanges { ref elem, .. }
+            | &ImageElementMicrotask::Decode { ref elem, .. } => enter_auto_realm(cx, &**elem),
         };
         let cx = &mut realm;
         match *self {
@@ -1742,7 +1734,12 @@ impl HTMLImageElementMethods<crate::DomTypeHolder> for HTMLImageElement {
     make_url_setter!(SetSrc, "src");
 
     // https://html.spec.whatwg.org/multipage/#dom-img-srcset
-    make_url_getter!(Srcset, "srcset");
+    fn Srcset(&self) -> USVString {
+        self.upcast::<Element>()
+            .get_attribute_string_value(&local_name!("srcset"))
+            .unwrap_or_default()
+            .into()
+    }
     // https://html.spec.whatwg.org/multipage/#dom-img-src
     make_url_setter!(SetSrcset, "srcset");
 
@@ -1834,8 +1831,8 @@ impl HTMLImageElementMethods<crate::DomTypeHolder> for HTMLImageElement {
         // the img element's current request's state is completely available and its pending request
         // is null; or the img element's current request's state is broken and its pending request
         // is null, then return true.
-        if matches!(self.image_request.get(), ImageRequestPhase::Current) &&
-            matches!(
+        if matches!(self.image_request.get(), ImageRequestPhase::Current)
+            && matches!(
                 self.current_request.borrow().state,
                 State::CompletelyAvailable | State::Broken
             )
@@ -2030,10 +2027,10 @@ impl VirtualMethods for HTMLImageElement {
 
     fn attribute_affects_presentational_hints(&self, attr: AttrRef<'_>) -> bool {
         match attr.local_name() {
-            &local_name!("width") |
-            &local_name!("height") |
-            &local_name!("hspace") |
-            &local_name!("vspace") => true,
+            &local_name!("width")
+            | &local_name!("height")
+            | &local_name!("hspace")
+            | &local_name!("vspace") => true,
             _ => self
                 .super_type()
                 .unwrap()
@@ -2043,10 +2040,10 @@ impl VirtualMethods for HTMLImageElement {
 
     fn parse_plain_attribute(&self, name: &LocalName, value: DOMString) -> AttrValue {
         match name {
-            &local_name!("width") |
-            &local_name!("height") |
-            &local_name!("hspace") |
-            &local_name!("vspace") => AttrValue::from_dimension(value.into()),
+            &local_name!("width")
+            | &local_name!("height")
+            | &local_name!("hspace")
+            | &local_name!("vspace") => AttrValue::from_dimension(value.into()),
             _ => self
                 .super_type()
                 .unwrap()

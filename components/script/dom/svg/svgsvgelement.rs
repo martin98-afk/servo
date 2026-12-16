@@ -441,5 +441,6 @@ impl VirtualMethods for SVGSVGElement {
         }
 
         self.invalidate_cached_serialized_subtree_and_rasterization_result(cx.no_gc());
+        self.owner_window().image_cache().remove_rasterized_image(&self.uuid);
     }
 }

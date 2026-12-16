@@ -8,7 +8,6 @@ use std::default::Default;
 use std::rc::Rc;
 use std::str::FromStr;
 
-use bytes::BytesMut;
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, local_name};
 use js::context::{JSContext, NoGC};
@@ -56,7 +55,7 @@ use crate::dom::html::links::relations::LinkRelations;
 use crate::dom::medialist::MediaList;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{BindContext, Node, NodeTraits, UnbindContext};
-use crate::dom::srcset::SourceSet;
+use crate::dom::srcset::select_from_srcset;
 use crate::dom::types::EventTarget;
 use crate::scripting::fetching_options::ScriptFetchOptions;
 use crate::scripting::script_module::fetch_a_modulepreload_module;
@@ -108,8 +107,6 @@ pub(crate) struct HTMLLinkElement {
     previous_media_environment_matched: Cell<bool>,
     /// Line number this element was created on
     line_number: u64,
-    /// <https://html.spec.whatwg.org/multipage/#source-set>
-    source_set: DomRefCell<SourceSet>,
     /// <https://html.spec.whatwg.org/multipage/#dom-link-blocking>
     blocking: MutNullableDom<DOMTokenList>,
 }
@@ -135,7 +132,6 @@ impl HTMLLinkElement {
             previous_type_matched: Cell::new(true),
             previous_media_environment_matched: Cell::new(true),
             line_number: creator.return_line_number(),
-            source_set: DomRefCell::new(SourceSet::new()),
             blocking: Default::default(),
         }
     }
@@ -217,16 +213,17 @@ impl HTMLLinkElement {
     }
 
     pub(crate) fn is_alternate(&self) -> bool {
-        self.relations.get().contains(LinkRelations::ALTERNATE) &&
-            !self
+        self.relations.get().contains(LinkRelations::ALTERNATE)
+            && !self
                 .upcast::<Element>()
                 .get_string_attribute(&local_name!("title"))
                 .is_empty()
     }
 
     pub(crate) fn is_effectively_disabled(&self) -> bool {
-        (self.is_alternate() && !self.is_explicitly_enabled.get()) ||
-            self.upcast::<Element>()
+        (self.is_alternate() && !self.is_explicitly_enabled.get())
+            || self
+                .upcast::<Element>()
                 .has_attribute(&local_name!("disabled"))
     }
 
@@ -280,9 +277,9 @@ impl VirtualMethods for HTMLLinkElement {
 
         // For stylesheets, we should only refetch when the actual attribute value
         // has been changed.
-        if self.relations.get().contains(LinkRelations::STYLESHEET) &&
-            let AttributeMutation::Set(Some(previous_value)) = mutation &&
-            **previous_value == **attr.value()
+        if self.relations.get().contains(LinkRelations::STYLESHEET)
+            && let AttributeMutation::Set(Some(previous_value)) = mutation
+            && **previous_value == **attr.value()
         {
             return;
         }
@@ -308,7 +305,11 @@ impl VirtualMethods for HTMLLinkElement {
             local_name!("href") => {
                 // https://html.spec.whatwg.org/multipage/#attr-link-href
                 // > If both the href and imagesrcset attributes are absent, then the element does not define a link.
-                if is_removal {
+                if is_removal
+                    && !self
+                        .upcast::<Element>()
+                        .has_attribute(&local_name!("imagesrcset"))
+                {
                     if self.relations.get().contains(LinkRelations::STYLESHEET) {
                         self.remove_stylesheet(cx.no_gc());
                     }
@@ -344,19 +345,11 @@ impl VirtualMethods for HTMLLinkElement {
                     self.fetch_and_process_modulepreload(cx);
                 }
             },
-            local_name!("imagesrcset") => {
-                self.source_set
-                    .safe_borrow_mut(cx.no_gc())
-                    .update_source_set(cx.no_gc(), self.upcast::<Element>());
-            },
-            local_name!("imagesizes") => {
-                if self
-                    .upcast::<Element>()
-                    .has_attribute(&local_name!("imagesrcset"))
-                {
-                    self.source_set
-                        .safe_borrow_mut(cx.no_gc())
-                        .update_source_set(cx.no_gc(), self.upcast::<Element>());
+            local_name!("imagesrcset") | local_name!("imagesizes") => {
+                // Responsive image preloads must be reselected when either source-set
+                // attribute changes, including when href is absent.
+                if self.relations.get().contains(LinkRelations::PRELOAD) {
+                    self.handle_preload_url(cx.no_gc());
                 }
             },
             local_name!("sizes") if self.relations.get().contains(LinkRelations::ICON) => {
@@ -381,8 +374,8 @@ impl VirtualMethods for HTMLLinkElement {
                 // https://html.spec.whatwg.org/multipage/#link-type-preload
                 // When the as attribute of the link element of an external resource link
                 // that is already browsing-context connected is changed.
-                if self.relations.get().contains(LinkRelations::PRELOAD) &&
-                    let AttributeMutation::Set(Some(_)) = mutation
+                if self.relations.get().contains(LinkRelations::PRELOAD)
+                    && let AttributeMutation::Set(Some(_)) = mutation
                 {
                     self.handle_preload_url(cx.no_gc());
                 }
@@ -404,8 +397,8 @@ impl VirtualMethods for HTMLLinkElement {
                 // is already browsing-context connected, but was previously not obtained due to
                 // the type attribute specifying an unsupported type for the request destination,
                 // is set, removed, or changed.
-                if self.relations.get().contains(LinkRelations::PRELOAD) &&
-                    !self.previous_type_matched.get()
+                if self.relations.get().contains(LinkRelations::PRELOAD)
+                    && !self.previous_type_matched.get()
                 {
                     self.handle_preload_url(cx.no_gc());
                 }
@@ -415,8 +408,8 @@ impl VirtualMethods for HTMLLinkElement {
                 // When the media attribute of the link element of an external resource link that
                 // is already browsing-context connected, but was previously not obtained due to
                 // the media attribute not matching the environment, is changed or removed.
-                if self.relations.get().contains(LinkRelations::PRELOAD) &&
-                    !self.previous_media_environment_matched.get()
+                if self.relations.get().contains(LinkRelations::PRELOAD)
+                    && !self.previous_media_environment_matched.get()
                 {
                     match mutation {
                         AttributeMutation::Removed | AttributeMutation::Set(Some(_)) => {
@@ -424,8 +417,8 @@ impl VirtualMethods for HTMLLinkElement {
                         },
                         _ => {},
                     };
-                } else if self.relations.get().contains(LinkRelations::STYLESHEET) &&
-                    let Some(ref stylesheet) = *self.stylesheet.safe_borrow_mut(cx.no_gc())
+                } else if self.relations.get().contains(LinkRelations::STYLESHEET)
+                    && let Some(ref stylesheet) = *self.stylesheet.safe_borrow_mut(cx.no_gc())
                 {
                     let document = self.owner_document();
                     let shared_lock = document.style_shared_author_lock().clone();
@@ -471,9 +464,9 @@ impl VirtualMethods for HTMLLinkElement {
             self.owner_document().set_ever_had_favicon_link(true);
         }
 
-        if context.tree_connected &&
-            (href.as_ref().is_some_and(|x| !x.is_empty()) ||
-                element.has_attribute(&local_name!("imagesrcset")))
+        if context.tree_connected
+            && (href.as_ref().is_some_and(|x| !x.is_empty())
+                || element.has_attribute(&local_name!("imagesrcset")))
         {
             let relations = self.relations.get();
             // https://html.spec.whatwg.org/multipage/#link-type-stylesheet:fetch-and-process-the-linked-resource
@@ -548,7 +541,6 @@ impl HTMLLinkElement {
             cross_origin: cors_setting_for_element(element),
             referrer_policy: referrer_policy_for_element(element),
             policy_container: document.policy_container().clone(),
-            source_set: Some(self.source_set.borrow().clone()),
             origin: document.borrow().origin().immutable().to_owned(),
             request_client: global.request_client(None),
             referrer: global.get_referrer(),
@@ -577,9 +569,6 @@ impl HTMLLinkElement {
         if let Some(type_attribute) = element.get_attribute_string_value(&local_name!("type")) {
             options.link_type = type_attribute;
         }
-
-        // Step 6. Assert: options's href is not the empty string, or options's source set is not null.
-        assert!(!options.href.is_empty() || options.source_set.is_some());
 
         // Step 7. Return options.
         options
@@ -694,7 +683,6 @@ impl HTMLLinkElement {
             url,
             link: Some(Trusted::new(self)),
             type_: LinkFetchContextType::Prefetch,
-            response_body: BytesMut::new(),
         };
 
         document.fetch_background(request, fetch_context);
@@ -772,8 +760,8 @@ impl HTMLLinkElement {
         if is_removal {
             self.is_explicitly_enabled.set(true);
         }
-        if let Some(stylesheet) = self.get_stylesheet() &&
-            stylesheet.set_disabled(!is_removal)
+        if let Some(stylesheet) = self.get_stylesheet()
+            && stylesheet.set_disabled(!is_removal)
         {
             self.stylesheet_list_owner().invalidate_stylesheets(no_gc);
         }
@@ -814,8 +802,8 @@ impl HTMLLinkElement {
             }) => {
                 self.owner_document().process_favicon_image(image, false);
             },
-            ImageCacheResult::Available(ImageOrMetadataAvailable::MetadataAvailable(_, id)) |
-            ImageCacheResult::Pending(id) => {
+            ImageCacheResult::Available(ImageOrMetadataAvailable::MetadataAvailable(_, id))
+            | ImageCacheResult::Pending(id) => {
                 self.register_image_cache_callback(id);
             },
             ImageCacheResult::ReadyForRequest(id) => {
@@ -872,10 +860,7 @@ impl HTMLLinkElement {
     /// <https://html.spec.whatwg.org/multipage/#link-type-preload:fetch-and-process-the-linked-resource-2>
     /// and type matching destination steps of <https://html.spec.whatwg.org/multipage/#preload>
     fn handle_preload_url(&self, no_gc: &NoGC) {
-        // Step 1. Update the source set for el.
-        self.source_set
-            .safe_borrow_mut(no_gc)
-            .update_source_set(no_gc, self.upcast::<Element>());
+        // Step 1. Defer source selection until we know the destination is an image.
         // Step 2. Let options be the result of creating link options from el.
         let mut options = self.processing_options();
         // Step 3. Let destination be the result of translating the keyword
@@ -897,6 +882,24 @@ impl HTMLLinkElement {
         }
         // Step 6. Preload options, with the following steps given a response response:
         let document = self.upcast::<Node>().owner_doc();
+        let element = self.upcast::<Element>();
+        if destination == Destination::Image
+            && let Some(srcset) = element.get_attribute_string_ref(&local_name!("imagesrcset"))
+        {
+            let sizes = element
+                .get_attribute_string_ref(&local_name!("imagesizes"))
+                .unwrap_or_default();
+            let selected_url = {
+                let srcset_value = srcset.value();
+                let sizes_value = sizes.value();
+                select_from_srcset(&options.href, &srcset_value, &sizes_value, &document)
+                    .map(|(url, _)| url.to_owned())
+            };
+            let Some(url) = selected_url else {
+                return;
+            };
+            options.href = url;
+        }
         options.preload(
             self.owner_window_unrooted(no_gc).webview_id(),
             Some(Trusted::new(self)),
@@ -1071,8 +1074,9 @@ impl StylesheetOwner for HTMLLinkElement {
         //
         // https://html.spec.whatwg.org/multipage/#link-type-stylesheet:implicitly-potentially-render-blocking
         // > A link element of this type is implicitly potentially render-blocking if the element was created by its node document's parser.
-        self.parser_inserted() ||
-            self.blocking
+        self.parser_inserted()
+            || self
+                .blocking
                 .get()
                 .is_some_and(|list| list.Contains(DOMString::from_static("render")))
     }
@@ -1151,7 +1155,12 @@ impl HTMLLinkElementMethods<crate::DomTypeHolder> for HTMLLinkElement {
     make_setter!(SetType, "type");
 
     // https://html.spec.whatwg.org/multipage/#dom-link-imagesrcset
-    make_url_getter!(ImageSrcset, "imagesrcset");
+    fn ImageSrcset(&self) -> USVString {
+        self.upcast::<Element>()
+            .get_attribute_string_value(&local_name!("imagesrcset"))
+            .unwrap_or_default()
+            .into()
+    }
 
     // https://html.spec.whatwg.org/multipage/#dom-link-imagesrcset
     make_url_setter!(SetImageSrcset, "imagesrcset");

@@ -260,6 +260,12 @@ impl ImageResolver {
         node: OpaqueNode,
         svg_id: Option<Uuid>,
     ) -> Option<RasterImage> {
+        let fallback = || {
+            svg_id.and_then(|svg_id| {
+                self.image_cache
+                    .fallback_rasterized_vector_image(&svg_id)
+            })
+        };
         match self
             .image_cache
             .rasterize_vector_image(image_id, size, svg_id)
@@ -273,10 +279,14 @@ impl ImageResolver {
                         node: node.into(),
                         size,
                     });
-                None
+                fallback()
             },
-            RasterizationResult::InvalidSvgParameters => None,
+            RasterizationResult::InvalidSvgParameters => fallback(),
         }
+    }
+
+    pub(crate) fn fallback_vector_image(&self, svg_id: Uuid) -> Option<RasterImage> {
+        self.image_cache.fallback_rasterized_vector_image(&svg_id)
     }
 
     /// Resolve a cached image to a WebRender [`ImageKey`]

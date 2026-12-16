@@ -95,10 +95,7 @@ impl<'a> image::ImageDecoder for GenericImageDecoder<'a> {
         }
     }
 
-    fn read_image(self, buf: &mut [u8]) -> ImageResult<()>
-    where
-        Self: Sized,
-    {
+    fn read_image(self, buf: &mut [u8]) -> ImageResult<()> {
         match self {
             GenericImageDecoder::Apng(_) => {
                 unreachable!("Animated image should never go into non-animated values")
@@ -262,10 +259,10 @@ impl<'a> ServoImageDecoder<'a> for DefaultImageDecoder<'a> {
         match &self.decoder {
             GenericImageDecoder::Apng(_) | GenericImageDecoder::Gif(_) => true,
             GenericImageDecoder::Webp(decoder) => decoder.has_animation(),
-            GenericImageDecoder::Png(_) |
-            GenericImageDecoder::Jpeg(_) |
-            GenericImageDecoder::Bmp(_) |
-            GenericImageDecoder::Ico(_) => false,
+            GenericImageDecoder::Png(_)
+            | GenericImageDecoder::Jpeg(_)
+            | GenericImageDecoder::Bmp(_)
+            | GenericImageDecoder::Ico(_) => false,
             GenericImageDecoder::Cur(_) => false,
         }
     }
@@ -338,7 +335,9 @@ where
     // This uses `map_while`, because the first non-decodable frame seems to
     // send the frame iterator into an infinite loop. See
     // <https://github.com/image-rs/image/issues/2442>.
-    let mut frame_data = vec![];
+    // Append each decoded frame directly to its final backing buffer. Keeping every
+    // DynamicImage alive until the end doubles peak memory for large animations.
+    let mut bytes = Vec::new();
     let mut total_number_of_bytes = 0;
     let mut is_opaque = true;
     let loop_count = match animated_image_decoder.loop_count() {
@@ -362,7 +361,10 @@ where
             is_opaque = rgba8_premultiply_inplace(animated_frame.buffer_mut()) && is_opaque;
 
             let frame_start = total_number_of_bytes;
-            total_number_of_bytes += animated_frame.buffer().len();
+            let frame_bytes = animated_frame.buffer();
+            let frame_end = total_number_of_bytes + frame_bytes.len();
+            bytes.extend_from_slice(frame_bytes);
+            total_number_of_bytes = frame_end;
 
             // The image size should be at least as large as the largest frame.
             let frame_width = animated_frame.buffer().width();
@@ -377,8 +379,6 @@ where
                 height: frame_height,
             };
 
-            frame_data.push(animated_frame);
-
             Some(frame)
         })
         .collect();
@@ -386,12 +386,6 @@ where
     if frames.is_empty() {
         debug!("Animated Image decoding error");
         return None;
-    }
-
-    // Coalesce the frame data into one single shared memory region.
-    let mut bytes = Vec::with_capacity(total_number_of_bytes);
-    for frame in frame_data {
-        bytes.extend_from_slice(frame.buffer());
     }
 
     Some(RasterImage {

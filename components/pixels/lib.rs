@@ -513,9 +513,9 @@ impl RasterImage {
     /// For animations the image already exists in a cache in 'Painter'. We just send the description.
     /// Currently we do not support 'PixelFormat::RGB8'
     pub fn webrender_image_descriptor_and_offset_for_frame(&self) -> Option<ImageDescriptor> {
-        if self.format == PixelFormat::RGB8 ||
-            self.format == PixelFormat::K8 ||
-            self.format == PixelFormat::KA8
+        if self.format == PixelFormat::RGB8
+            || self.format == PixelFormat::K8
+            || self.format == PixelFormat::KA8
         {
             return None;
         }
@@ -688,8 +688,8 @@ pub fn generic_transform_inplace<
             2 => {
                 let a = rgba[3];
 
-                if let Some(a) = NonZeroU8::new(a) &&
-                    a != NonZeroU8::MAX
+                if let Some(a) = NonZeroU8::new(a)
+                    && a != NonZeroU8::MAX
                 {
                     rgba[0] = unmultiply_u8_color(rgba[0], a);
                     rgba[1] = unmultiply_u8_color(rgba[1], a);

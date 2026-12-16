@@ -515,6 +515,10 @@ struct ImageCacheStore {
     /// Maps a pending image id to a set of sizes for which that image was requested
     svg_rasterization_task_store: SvgRasterizationTaskStore,
 
+    /// Last successfully rasterized image for each inline SVG element. It is kept alive
+    /// while a mutation is reserialized and rasterized, so painting never drops the SVG.
+    svg_fallback_images: FxHashMap<Uuid, RasterImage>,
+
     /// The [`RasterImage`] used for the broken image icon, initialized lazily, only when necessary.
     #[conditional_malloc_size_of]
     broken_image_icon_image: OnceCell<Option<Arc<RasterImage>>>,
@@ -742,38 +746,6 @@ impl ImageCacheStore {
         }
     }
 
-    fn remove_rasterized_vector_image(
-        &mut self,
-        image_id: &PendingImageId,
-        device_size: &DeviceIntSize,
-    ) {
-        if let Some(entry) = self
-            .rasterized_vector_images
-            .remove(&(*image_id, *device_size))
-        {
-            if let Some(result) = entry.result {
-                if let Some(image_id) = result.id {
-                    self.paint_api.update_images(
-                        self.webview_id.into(),
-                        vec![ImageUpdate::DeleteImage(image_id)].into(),
-                    );
-                }
-            } else {
-                // If there is no corresponding rasterized_vector_image result,
-                // then the vector image is either being rasterized or is in
-                // self.store.key_cache.pending_image_keys. Either way, we need to notify the
-                // KeyCache that it was evicted.
-                self.evict_image_from_keycache(image_id, device_size);
-            }
-        } else {
-            // If there is no corresponding rasterized_vector_image result,
-            // then the vector image is either being rasterized or is in
-            // self.store.key_cache.pending_image_keys. Either way, we need to notify the
-            // KeyCache that it was evicted.
-            self.evict_image_from_keycache(image_id, device_size);
-        }
-    }
-
     /// Return a completed image if it exists, or None if there is no complete load
     /// or the complete load is not fully decoded or is unavailable.
     fn get_completed_image_if_available(
@@ -869,6 +841,7 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
                 webview_id,
                 key_cache: KeyCache::new(),
                 svg_rasterization_task_store: SvgRasterizationTaskStore::default(),
+                svg_fallback_images: FxHashMap::default(),
             })),
             svg_id_image_id_map: Arc::new(Mutex::new(FxHashMap::default())),
             broken_image_icon_data: self.broken_image_icon_data.clone(),
@@ -1064,6 +1037,11 @@ impl ImageCache for ImageCacheImpl {
     ) -> RasterizationResult {
         let mut store = self.store.lock();
         let Some(vector_image) = store.vector_images.get(&image_id).cloned() else {
+            if let Some(svg_id) = svg_id &&
+                let Some(fallback) = store.svg_fallback_images.get(&svg_id)
+            {
+                return RasterizationResult::Image(fallback.clone());
+            }
             warn!("Unknown image id {image_id:?} requested for rasterization");
             return RasterizationResult::InvalidSvgParameters;
         };
@@ -1071,12 +1049,17 @@ impl ImageCache for ImageCacheImpl {
         // This early return relies on the fact that the result of image rasterization cannot
         // ever be `None`. If that were the case we would need to check whether the entry
         // in the `HashMap` was `Occupied` or not.
-        let entry = store
+        let completed = store
             .rasterized_vector_images
             .entry((image_id, requested_size))
-            .or_default();
-        if let Some(result) = entry.result.as_ref() {
-            return RasterizationResult::Image(result.clone());
+            .or_default()
+            .result
+            .clone();
+        if let Some(result) = completed {
+            if let Some(svg_id) = svg_id {
+                store.remove_svg_fallback(&svg_id);
+            }
+            return RasterizationResult::Image(result);
         }
 
         if let Some(svg_id) = svg_id &&
@@ -1235,20 +1218,15 @@ impl ImageCache for ImageCacheImpl {
     }
 
     fn evict_rasterized_image(&self, svg_id: &Uuid) {
-        let mut store = self.store.lock();
-        if let Some(mapped_image_id) = self.svg_id_image_id_map.lock().remove(svg_id) {
-            store.pending_loads.remove(&mapped_image_id);
-            store.vector_images.remove(&mapped_image_id);
-            let images_to_remove = store
-                .rasterized_vector_images
-                .keys()
-                .filter(|(id, _size)| *id == mapped_image_id)
-                .cloned()
-                .collect::<Vec<_>>();
-            for (id, requested_size) in images_to_remove {
-                store.remove_rasterized_vector_image(&id, &requested_size);
-            }
-        }
+        self.evict_rasterized_image_inner(svg_id, true);
+    }
+
+    fn remove_rasterized_image(&self, svg_id: &Uuid) {
+        self.evict_rasterized_image_inner(svg_id, false);
+    }
+
+    fn fallback_rasterized_vector_image(&self, svg_id: &Uuid) -> Option<RasterImage> {
+        self.store.lock().svg_fallback_images.get(svg_id).cloned()
     }
 
     /// Inform the image cache about a response for a pending request.
@@ -1417,6 +1395,11 @@ impl ImageCacheStore {
                     .filter_map(|task| task.result.as_ref()?.id.map(ImageUpdate::DeleteImage)),
             )
             .chain(
+                self.svg_fallback_images
+                    .values()
+                    .filter_map(|image| image.id.map(ImageUpdate::DeleteImage)),
+            )
+            .chain(
                 self.broken_image_icon_image
                     .get()
                     .and_then(|icon| icon.as_ref())
@@ -1435,10 +1418,36 @@ impl ImageCacheStore {
         self.vector_images = Default::default();
         self.rasterized_vector_images = Default::default();
         self.svg_rasterization_task_store = Default::default();
+        self.svg_fallback_images = Default::default();
         self.pending_loads = Default::default();
         self.key_cache = Default::default();
 
         let _ = self.broken_image_icon_image.take();
+    }
+
+    fn delete_raster_image(&self, image: &RasterImage) {
+        if let Some(id) = image.id {
+            self.paint_api.update_images(
+                self.webview_id.into(),
+                vec![ImageUpdate::DeleteImage(id)].into(),
+            );
+        }
+    }
+
+    fn remove_svg_fallback(&mut self, svg_id: &Uuid) {
+        if let Some(image) = self.svg_fallback_images.remove(svg_id) {
+            self.delete_raster_image(&image);
+        }
+    }
+
+    fn store_svg_fallback(&mut self, svg_id: &Uuid, image: RasterImage) {
+        let new_id = image.id;
+        if let Some(old) = self.svg_fallback_images.insert(*svg_id, image) &&
+            old.id.is_some() &&
+            old.id != new_id
+        {
+            self.delete_raster_image(&old);
+        }
     }
 }
 
@@ -1449,6 +1458,42 @@ impl Drop for ImageCacheStore {
 }
 
 impl ImageCacheImpl {
+    fn evict_rasterized_image_inner(&self, svg_id: &Uuid, keep_fallback: bool) {
+        let mut store = self.store.lock();
+        if !keep_fallback {
+            store.remove_svg_fallback(svg_id);
+        }
+        if let Some(mapped_image_id) = self.svg_id_image_id_map.lock().remove(svg_id) {
+            store.pending_loads.remove(&mapped_image_id);
+            store.vector_images.remove(&mapped_image_id);
+            let keys_to_remove = store
+                .rasterized_vector_images
+                .keys()
+                .filter(|(id, _size)| *id == mapped_image_id)
+                .cloned()
+                .collect::<Vec<_>>();
+            for (id, requested_size) in keys_to_remove {
+                if let Some(task) = store
+                    .rasterized_vector_images
+                    .remove(&(id, requested_size))
+                {
+                    if let Some(image) = task.result {
+                        if keep_fallback && image.id.is_some() {
+                            store.store_svg_fallback(svg_id, image);
+                        } else {
+                            store.delete_raster_image(&image);
+                        }
+                    } else {
+                        store.evict_image_from_keycache(&id, &requested_size);
+                    }
+                }
+            }
+            store
+                .svg_rasterization_task_store
+                .remove_all_for_id(mapped_image_id);
+        }
+    }
+
     /// Require self.store.lock() before calling.
     fn add_listener_with_store(&self, store: &mut ImageCacheStore, listener: ImageLoadListener) {
         let id = listener.id;

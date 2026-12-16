@@ -30,6 +30,7 @@ use style::values::computed::image::Image as ComputedImage;
 use style::values::generics::counters::{GenericContentItem, GenericContentItems};
 use style::values::specified::length::LengthPercentage;
 use url::Url;
+use uuid::Uuid;
 use web_atoms::local_name;
 use webrender_api::ImageKey;
 
@@ -160,6 +161,7 @@ pub(crate) enum ReplacedContentKind {
     SVGElement {
         vector_image: Option<VectorImage>,
         has_viewbox: bool,
+        svg_id: Uuid,
     },
     Audio,
 }
@@ -324,6 +326,7 @@ impl ReplacedContents {
             ReplacedContentKind::SVGElement {
                 vector_image,
                 has_viewbox: svg_data.view_box_ratio.is_some(),
+                svg_id: svg_data.svg_id,
             },
             natural_size,
         )
@@ -636,9 +639,49 @@ impl ReplacedContents {
             ReplacedContentKind::SVGElement {
                 vector_image,
                 has_viewbox,
+                svg_id,
             } => {
                 let Some(vector_image) = vector_image else {
-                    return vec![];
+                    let Some(fallback) = layout_context
+                        .image_resolver
+                        .fallback_vector_image(*svg_id)
+                    else {
+                        return vec![];
+                    };
+                    let Some(image_key) = fallback.id else {
+                        return vec![];
+                    };
+                    if !has_viewbox {
+                        rect = PhysicalSize::new(
+                            fallback
+                                .metadata
+                                .width
+                                .try_into()
+                                .map_or(MAX_AU, Au::from_px),
+                            fallback
+                                .metadata
+                                .height
+                                .try_into()
+                                .map_or(MAX_AU, Au::from_px),
+                        )
+                        .into();
+                    }
+                    return vec![FragmentAndLogicalRect::new(
+                        Fragment::Image(Arc::new(ImageFragment {
+                            base,
+                            style: style.clone().into(),
+                            selected_style: self.selected_style.clone(),
+                            clip,
+                            image_key: Some(image_key),
+                            showing_broken_image_icon: false,
+                            url: None,
+                            load_time: None,
+                            natural_width: self.natural_size.width,
+                            natural_height: self.natural_size.height,
+                            selected: self.selected.clone(),
+                        })),
+                        logical_rect(rect),
+                    )];
                 };
 
                 if !has_viewbox {

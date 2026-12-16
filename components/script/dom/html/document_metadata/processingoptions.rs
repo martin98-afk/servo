@@ -5,7 +5,7 @@
 use std::str::FromStr;
 use std::sync::Arc;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use cssparser::match_ignore_ascii_case;
 use http::header::HeaderMap;
 use hyper_serde::Serde;
@@ -31,7 +31,7 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::medialist::MediaList;
 use crate::dom::node::NodeTraits;
 use crate::dom::performance::performanceresourcetiming::InitiatorType;
-use crate::dom::srcset::SourceSet;
+use crate::dom::srcset::select_from_srcset;
 use crate::dom::types::HTMLLinkElement;
 use crate::fetch::fetch::create_a_potential_cors_request_with_claim;
 use crate::fetch::network_listener::{
@@ -80,8 +80,6 @@ pub(crate) struct LinkProcessingOptions {
     pub(crate) referrer_policy: ReferrerPolicy,
     /// <https://html.spec.whatwg.org/multipage/#link-options-policy-container>
     pub(crate) policy_container: Arc<PolicyContainer>,
-    /// <https://html.spec.whatwg.org/multipage/#link-options-source-set>
-    pub(crate) source_set: Option<SourceSet>,
     /// <https://html.spec.whatwg.org/multipage/#link-options-origin>
     pub(crate) origin: ImmutableOrigin,
     pub(crate) referrer: Referrer,
@@ -278,7 +276,7 @@ impl LinkProcessingOptions {
 
     /// <https://html.spec.whatwg.org/multipage/#preload>
     pub(crate) fn preload(
-        mut self,
+        self,
         webview_id: WebViewId,
         link: Option<Trusted<HTMLLinkElement>>,
         document: &Document,
@@ -287,18 +285,6 @@ impl LinkProcessingOptions {
         //
         // Handled by callers, since we need to check the previous destination type
         assert!(self.type_matches_destination());
-        // Step 2. If options's destination is "image" and options's source set is not null,
-        // then set options's href to the result of selecting an image source from options's source set.
-        if self.destination == Destination::Image &&
-            let Some(srcset) = &mut self.source_set
-        {
-            self.href = String::from(
-                srcset
-                    .select_image_source_from_source_set(document)
-                    .unwrap_or_default()
-                    .0,
-            );
-        }
         // Step 3. Let request be the result of creating a link request given options.
         let Some(request) =
             self.create_link_request(webview_id, &document.owner_global(), document)
@@ -325,7 +311,6 @@ impl LinkProcessingOptions {
             url,
             link,
             type_: LinkFetchContextType::Preload,
-            response_body: BytesMut::new(),
         };
         document.insert_preloaded_resource(key, preload_id);
         // Step 11. Set controller to the result of fetching request, with processResponseConsumeBody
@@ -393,9 +378,9 @@ pub(crate) fn process_link_headers(
         // Not applicable, that's in `link_object.params`
         // Step 2.3. Let expectedPhase be "media" if either "srcset", "imagesrcset",
         // or "media" exist in attribs; otherwise "pre-media".
-        let expected_phase = if link_object.has_key_in_link_header("srcset") ||
-            link_object.has_key_in_link_header("imagesrcset") ||
-            link_object.has_key_in_link_header("media")
+        let expected_phase = if link_object.has_key_in_link_header("srcset")
+            || link_object.has_key_in_link_header("imagesrcset")
+            || link_object.has_key_in_link_header("media")
         {
             LinkProcessingPhase::Media
         } else {
@@ -406,8 +391,8 @@ pub(crate) fn process_link_headers(
             continue;
         }
         // Step 2.5. If attribs["media"] exists and attribs["media"] does not match the environment, then continue.
-        if let Some(media) = link_object.value_for_key_in_link_header("media") &&
-            !MediaList::matches_environment(document, media)
+        if let Some(media) = link_object.value_for_key_in_link_header("media")
+            && !MediaList::matches_environment(document, media)
         {
             continue;
         }
@@ -421,7 +406,6 @@ pub(crate) fn process_link_headers(
             cross_origin: None,
             referrer_policy: ReferrerPolicy::EmptyString,
             policy_container: document.policy_container().clone(),
-            source_set: None,
             origin: document.origin().immutable().to_owned(),
             request_client: global.request_client(None),
             referrer: global.get_referrer(),
@@ -435,15 +419,16 @@ pub(crate) fn process_link_headers(
         // Step 2.8. If attribs["imagesrcset"] exists and attribs["imagesizes"] exists,
         // then set options's source set to the result of creating a source set given
         // linkObject["target_uri"], attribs["imagesrcset"], attribs["imagesizes"], and null.
-        if let Some(imagesrcset) = link_object.value_for_key_in_link_header("imagesrcset") &&
-            let Some(imagesizes) = link_object.value_for_key_in_link_header("imagesizes")
+        if options.destination == Destination::Image
+            && let Some(imagesrcset) = link_object.value_for_key_in_link_header("imagesrcset")
+            && let Some(imagesizes) = link_object.value_for_key_in_link_header("imagesizes")
         {
-            options.source_set = Some(SourceSet::create_source_set(
-                &link_object.url,
-                imagesrcset,
-                imagesizes,
-                document,
-            ))
+            let Some((url, _)) =
+                select_from_srcset(&link_object.url, imagesrcset, imagesizes, document)
+            else {
+                continue;
+            };
+            options.href = url.to_owned();
         }
         // Step 2.9. Run the process a link header steps for rel given options.
         options.process_link_header(rel, document);
@@ -473,8 +458,6 @@ pub(crate) struct LinkFetchContext {
 
     /// The type of fetching we perform, used when report timings.
     pub(crate) type_: LinkFetchContextType,
-
-    pub(crate) response_body: BytesMut,
 }
 
 impl FetchResponseListener for LinkFetchContext {
@@ -495,11 +478,8 @@ impl FetchResponseListener for LinkFetchContext {
         _: &mut js::context::JSContext,
         _: &GlobalScope,
         _: RequestId,
-        chunk: Bytes,
+        _chunk: Bytes,
     ) {
-        if matches!(self.type_, LinkFetchContextType::Preload) {
-            self.response_body.extend_from_slice(&chunk);
-        }
     }
 
     /// Step 7 of <https://html.spec.whatwg.org/multipage/#link-type-prefetch:fetch-and-process-the-linked-resource-2>
@@ -534,11 +514,6 @@ impl FetchResponseListener for LinkFetchContext {
         violations: Vec<Violation>,
     ) {
         global.report_csp_violations(cx, violations, None, None);
-    }
-
-    fn process_content_length(&mut self, _request_id: RequestId, size: usize) {
-        self.response_body
-            .reserve(size.saturating_sub(self.response_body.len()));
     }
 }
 
