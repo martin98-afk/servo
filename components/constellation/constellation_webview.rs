@@ -385,11 +385,10 @@ impl ConstellationWebView {
     /// or a top-level pending change.
     pub(crate) fn is_navigating(&self, top_level_pipeline: Option<&Pipeline>) -> bool {
         let top_level_browsing_context_id = BrowsingContextId::from(self.webview_id);
-        !self.session_history_traversal_request_queue.is_empty()
-            || self.ongoing_history_traversal_request.is_some()
-            || top_level_pipeline.is_some_and(|pipeline| !pipeline.load_finished)
-            || self
-                .pending_changes
+        !self.session_history_traversal_request_queue.is_empty() ||
+            self.ongoing_history_traversal_request.is_some() ||
+            top_level_pipeline.is_some_and(|pipeline| !pipeline.load_finished) ||
+            self.pending_changes
                 .iter()
                 .any(|change| change.browsing_context_id == top_level_browsing_context_id)
     }
