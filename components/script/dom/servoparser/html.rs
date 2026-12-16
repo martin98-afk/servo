@@ -129,7 +129,11 @@ impl Tokenizer {
 }
 
 /// <https://html.spec.whatwg.org/multipage/#html-fragment-serialisation-algorithm>
-fn start_element<S: Serializer>(element: &Element, serializer: &mut S) -> io::Result<()> {
+fn start_element<S: Serializer>(
+    element: &Element,
+    serializer: &mut S,
+    skip_duplicate_xmlns: bool,
+) -> io::Result<()> {
     let name = QualName::new(
         None,
         element.namespace().clone(),
@@ -149,10 +153,22 @@ fn start_element<S: Serializer>(element: &Element, serializer: &mut S) -> io::Re
     }
 
     // Collect all the "normal" attributes
-    attributes.extend(element.attrs().borrow().iter().map(|attr| {
+    attributes.extend(element.attrs().borrow().iter().filter_map(|attr| {
         let qname = QualName::new(None, attr.namespace().clone(), attr.local_name().clone());
         let value = attr.value().clone();
-        (qname, value)
+
+        // xml5ever writes a namespace declaration from the element's namespace and
+        // then serializes DOM attributes. The declaration becomes invalid duplicate
+        // XML when the element already carries the same default xmlns attribute.
+        // HTML-parsed SVG can also retain xmlns as an unnamespaced attribute, so
+        // compare the qualified name and value rather than the attribute namespace.
+        let is_duplicate_xmlns = skip_duplicate_xmlns
+            && !element.namespace().is_empty()
+            && qname.prefix.is_none()
+            && qname.local == local_name!("xmlns")
+            && (qname.ns == ns!() || qname.ns == ns!(xmlns))
+            && &*value == &**element.namespace();
+        (!is_duplicate_xmlns).then_some((qname, value))
     }));
 
     let attr_refs = attributes.iter().map(|(qname, value)| {
@@ -285,6 +301,7 @@ pub(crate) fn serialize_html_fragment<S: Serializer>(
     traversal_scope: TraversalScope,
     serialize_shadow_roots: bool,
     shadow_roots: Vec<DomRoot<ShadowRoot>>,
+    skip_duplicate_xmlns: bool,
 ) -> io::Result<()> {
     let iter = SerializationIterator::new(
         cx,
@@ -297,7 +314,7 @@ pub(crate) fn serialize_html_fragment<S: Serializer>(
     for cmd in iter {
         match cmd {
             SerializationCommand::OpenElement(n) => {
-                start_element(&n, serializer)?;
+                start_element(&n, serializer, skip_duplicate_xmlns)?;
             },
             SerializationCommand::CloseElement(name) => {
                 serializer.end_elem(name)?;
@@ -386,6 +403,14 @@ impl Serialize for HtmlSerialize<'_> {
         // TODO: https://github.com/servo/servo/issues/42839
         let mut cx = unsafe { temp_cx() };
         let cx = &mut cx;
-        serialize_html_fragment(cx, self.node, serializer, traversal_scope, false, vec![])
+        serialize_html_fragment(
+            cx,
+            self.node,
+            serializer,
+            traversal_scope,
+            false,
+            vec![],
+            true,
+        )
     }
 }
