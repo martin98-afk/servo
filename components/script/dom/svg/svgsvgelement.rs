@@ -32,12 +32,10 @@ use crate::dom::bindings::str::DOMString;
 use crate::dom::console::Console;
 use crate::dom::document::Document;
 use crate::dom::element::attributes::storage::AttrRef;
-use crate::dom::element::{AttributeMutation, Element};
+use crate::dom::element::Element;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::virtualmethods::VirtualMethods;
-use crate::dom::node::{
-    ChildrenMutation, CloneChildrenFlag, Node, NodeDamage, NodeTraits, UnbindContext,
-};
+use crate::dom::node::{CloneChildrenFlag, Node, NodeDamage, NodeTraits, UnbindContext};
 use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
 
 #[dom_struct]
@@ -304,6 +302,10 @@ impl SVGSVGElement {
         let _ = root_node.AppendChild(cx, &cloned_node);
     }
 
+    pub(crate) fn invalidate_cached_serialized_subtree(&self, no_gc: &NoGC) {
+        self.invalidate_cached_serialized_subtree_and_rasterization_result(no_gc);
+    }
+
     fn invalidate_cached_serialized_subtree_and_rasterization_result(&self, no_gc: &NoGC) {
         let owner_window = self.owner_window();
         owner_window
@@ -383,19 +385,6 @@ impl VirtualMethods for SVGSVGElement {
         Some(self.upcast::<SVGGraphicsElement>() as &dyn VirtualMethods)
     }
 
-    fn attribute_mutated(
-        &self,
-        cx: &mut js::context::JSContext,
-        attr: AttrRef<'_>,
-        mutation: AttributeMutation,
-    ) {
-        self.super_type()
-            .unwrap()
-            .attribute_mutated(cx, attr, mutation);
-
-        self.invalidate_cached_serialized_subtree_and_rasterization_result(cx.no_gc());
-    }
-
     fn attribute_affects_presentational_hints(&self, attr: AttrRef<'_>) -> bool {
         match attr.local_name() {
             &local_name!("width") | &local_name!("height") => true,
@@ -444,14 +433,6 @@ impl VirtualMethods for SVGSVGElement {
                 .unwrap()
                 .parse_plain_attribute(name, value),
         }
-    }
-
-    fn children_changed(&self, cx: &mut JSContext, mutation: &ChildrenMutation) {
-        if let Some(super_type) = self.super_type() {
-            super_type.children_changed(cx, mutation);
-        }
-
-        self.invalidate_cached_serialized_subtree_and_rasterization_result(cx.no_gc());
     }
 
     fn unbind_from_tree(&self, cx: &mut js::context::JSContext, context: &UnbindContext<'_>) {
