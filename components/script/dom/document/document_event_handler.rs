@@ -329,7 +329,7 @@ impl DocumentEventHandler {
     }
 
     /// Note a pending input event, to be processed at the next `update_the_rendering` task.
-    pub(crate) fn note_pending_input_event(&self, event: ConstellationInputEvent) {
+    pub(crate) fn note_pending_input_event(&self, mut event: ConstellationInputEvent) {
         let pending = &mut *self.pending_input_state.borrow_mut();
         if matches!(event.event.event, InputEvent::MouseMove(..)) {
             // First try to replace any existing mouse move event.
@@ -339,6 +339,15 @@ impl DocumentEventHandler {
                 pending
                     .coalesced_mouse_move_event_ids
                     .push(mouse_move_event.event.id);
+                // Absolute positions replace one another, relative displacements add up.
+                if let InputEvent::MouseMove(previous) = &mouse_move_event.event.event
+                    && let Some((x, y)) = previous.movement
+                    && let InputEvent::MouseMove(next) = &mut event.event.event
+                    && let Some((dx, dy)) = next.movement.as_mut()
+                {
+                    *dx = dx.saturating_add(x);
+                    *dy = dy.saturating_add(y);
+                }
                 *mouse_move_event = event;
                 return;
             }
@@ -957,6 +966,29 @@ impl DocumentEventHandler {
             return;
         };
 
+        // While locked the embedder keeps the absolute point stationary, so
+        // dispatch relative motion before duplicate-position and hover checks.
+        if !is_compatibility_event_for_touch
+            && let Some(target) = self.window.Document().pointer_lock_element()
+        {
+            if let InputEvent::MouseMove(motion) = &input_event.event.event
+                && let Some(delta) = motion.movement
+            {
+                let mouse = MouseEvent::new_for_platform_motion_event(
+                    cx,
+                    &self.window,
+                    FireMouseEventType::Move,
+                    &hit_test_result,
+                    input_event,
+                );
+                mouse.set_movement(delta);
+                let pointer = mouse.to_pointer_event(cx, Atom::from("pointermove"));
+                pointer.upcast::<Event>().fire(cx, target.upcast());
+                mouse.upcast::<Event>().fire(cx, target.upcast());
+            }
+            return;
+        }
+
         {
             let mut maybe_drag_gesture = self.drag_gesture.borrow_mut();
             if maybe_drag_gesture.as_mut().is_some_and(|drag_gesture| {
@@ -1100,6 +1132,11 @@ impl DocumentEventHandler {
             &hit_test_result,
             input_event,
         );
+
+        if let Some(previous) = old_mouse_move_point {
+            let delta = hit_test_result.point_in_frame.to_i32() - previous.to_i32();
+            mouse_event.set_movement((delta.x, delta.y));
+        }
 
         // Send pointermove event before mousemove.
         // If pointer capture is active, retarget the pointer/mouse events to
@@ -1305,12 +1342,18 @@ impl DocumentEventHandler {
             HitTestFlags::empty()
         };
         // Ignore all incoming events without a hit test.
-        let Some(hit_test_result) = self
-            .window
-            .hit_test_from_input_event(cx, flags, input_event)
+        let Some(mut hit_test_result) =
+            self.window
+                .hit_test_from_input_event(cx, flags, input_event)
         else {
             return;
         };
+        if !input_event.is_compatibility_event_for_touch()
+            && let Some(target) = self.window.Document().pointer_lock_element()
+        {
+            hit_test_result.node = DomRoot::upcast(target);
+            hit_test_result.dom_position_for_selection = None;
+        }
 
         debug!(
             "{:?}: at {:?}",
@@ -2146,6 +2189,11 @@ impl DocumentEventHandler {
         if keyboard_event.event.state == KeyState::Down &&
             keyboard_event.event.key == Key::Named(NamedKey::Escape)
         {
+            let document = self.window.Document();
+            if document.pointer_lock_element().is_some() {
+                document.set_pointer_lock(None);
+                return InputEventResult::Consumed;
+            }
             self.close_request_steps(cx, Some((event, target)));
         } else {
             event.fire(cx, target);
@@ -2689,10 +2737,11 @@ impl DocumentEventHandler {
             .downcast::<Node>()
             .unwrap_or_else(|| document.upcast());
 
+        let paste_text = event.paste_text.as_deref();
         let event = &event.event;
         if let Some(editing_action) = editing_action_from_keyboard_event(event) {
             let editing_host = document.editing_context(cx.no_gc(), node);
-            if editing_host.perform_editing_action(cx, editing_action) {
+            if editing_host.perform_keyboard_action(cx, editing_action, paste_text) {
                 return input_event_result | InputEventResult::Consumed;
             }
         }

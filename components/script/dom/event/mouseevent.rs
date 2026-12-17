@@ -41,6 +41,7 @@ use crate::dom::window::Window;
 #[dom_struct]
 pub(crate) struct MouseEvent {
     uievent: UIEvent,
+    movement: Cell<(i32, i32)>,
 
     /// The point on the screen of where this [`MouseEvent`] was originally triggered,
     /// to use during the dispatch phase.
@@ -89,6 +90,7 @@ impl MouseEvent {
     pub(crate) fn new_inherited() -> MouseEvent {
         MouseEvent {
             uievent: UIEvent::new_inherited(),
+            movement: Default::default(),
             screen_point: Cell::new(Default::default()),
             client_point: Cell::new(Default::default()),
             page_point: Cell::new(Default::default()),
@@ -383,6 +385,9 @@ impl MouseEvent {
             &[],  // predicted_events
         );
 
+        pointer_event
+            .upcast::<MouseEvent>()
+            .set_movement(self.movement.get());
         pointer_event.upcast::<Event>().set_composed(composed);
 
         pointer_event
@@ -460,6 +465,10 @@ impl MouseEvent {
         self.button.get()
     }
 
+    pub(crate) fn set_movement(&self, movement: (i32, i32)) {
+        self.movement.set(movement);
+    }
+
     pub(crate) fn client_point(&self) -> Point2D<i32, CSSPixel> {
         self.client_point.get()
     }
@@ -506,7 +515,16 @@ impl MouseEventMethods<crate::DomTypeHolder> for MouseEvent {
         event
             .upcast::<Event>()
             .set_composed(init.parent.parent.parent.composed);
+        event.set_movement((init.movementX, init.movementY));
         Ok(event)
+    }
+
+    fn MovementX(&self) -> i32 {
+        self.movement.get().0
+    }
+
+    fn MovementY(&self) -> i32 {
+        self.movement.get().1
     }
 
     /// <https://w3c.github.io/pointerevents/#dom-mouseevent-screenx>

@@ -552,6 +552,8 @@ pub enum EmbedderMsg {
     GetWindowRect(WebViewId, GenericSender<DeviceIndependentIntRect>),
     /// Get the device independent screen size and available size.
     GetScreenMetrics(WebViewId, GenericSender<ScreenMetrics>),
+    /// The embedder should start or stop delivering relative mouse motion.
+    NotifyPointerLockChanged(WebViewId, bool),
     /// Entered or exited fullscreen.
     NotifyFullscreenStateChanged(WebViewId, bool),
     /// The [`LoadStatus`] of the Given `WebView` has changed.

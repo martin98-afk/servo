@@ -301,19 +301,26 @@ pub struct SoftwareRenderingContext {
 
 impl SoftwareRenderingContext {
     pub fn new(size: PhysicalSize<u32>) -> Result<Self, Error> {
-        Self::new_with_optional_refresh_driver(size, None)
+        Self::new_offscreen(size, None, false)
+    }
+
+    /// Use the hardware adapter for an offscreen surface with the same readback
+    /// contract. Callers can retry with new() if the driver rejects the surface.
+    pub fn new_accelerated(size: PhysicalSize<u32>) -> Result<Self, Error> {
+        Self::new_offscreen(size, None, true)
     }
 
     pub fn new_with_refresh_driver(
         size: PhysicalSize<u32>,
         refresh_driver: Rc<dyn RefreshDriver>,
     ) -> Result<Self, Error> {
-        Self::new_with_optional_refresh_driver(size, Some(refresh_driver))
+        Self::new_offscreen(size, Some(refresh_driver), false)
     }
 
-    fn new_with_optional_refresh_driver(
+    fn new_offscreen(
         size: PhysicalSize<u32>,
         refresh_driver: Option<Rc<dyn RefreshDriver>>,
+        accelerated: bool,
     ) -> Result<Self, Error> {
         if size.width == 0 || size.height == 0 {
             log::error!(
@@ -323,7 +330,11 @@ impl SoftwareRenderingContext {
         }
 
         let connection = Connection::new()?;
-        let adapter = connection.create_software_adapter()?;
+        let adapter = if accelerated {
+            connection.create_hardware_adapter()?
+        } else {
+            connection.create_software_adapter()?
+        };
         let surfman_rendering_info =
             SurfmanRenderingContext::new(&connection, &adapter, refresh_driver)?;
 

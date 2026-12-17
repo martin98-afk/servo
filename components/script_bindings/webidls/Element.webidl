@@ -149,6 +149,15 @@ dictionary ScrollIntoViewOptions : ScrollOptions {
 enum ScrollLogicalPosition { "start", "center", "end", "nearest" };
 enum ScrollIntoViewContainer { "all", "nearest" };
 
+// https://w3c.github.io/pointerlock/
+dictionary PointerLockOptions {
+  boolean unadjustedMovement = false;
+};
+
+partial interface Element {
+  [Pref="dom_pointer_lock_enabled"] Promise<undefined> requestPointerLock(optional PointerLockOptions options = {});
+};
+
 // https://fullscreen.spec.whatwg.org/#api
 enum FullscreenNavigationUI {
   "auto",

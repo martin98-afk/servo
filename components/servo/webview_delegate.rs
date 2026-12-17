@@ -990,6 +990,10 @@ pub trait WebViewDelegate {
     /// Notifies the embedder about media session events
     /// (i.e. when there is metadata for the active media session, playback state changes...).
     fn notify_media_session_event(&self, _webview: WebView, _event: MediaSessionEvent) {}
+    /// Embedders enabling dom_pointer_lock_enabled must hide the cursor and provide
+    /// relative mouse motion while locked. Release capture on focus loss.
+    fn notify_pointer_lock_changed(&self, _webview: WebView, _locked: bool) {}
+
     /// A notification that the [`WebView`] has entered or exited fullscreen mode. This is an
     /// opportunity for the embedder to transition the containing window into or out of fullscreen
     /// mode and to show or hide extra UI elements. Regardless of how the notification is handled,

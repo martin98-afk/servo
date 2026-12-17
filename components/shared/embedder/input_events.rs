@@ -156,15 +156,27 @@ impl InputEvent {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, MallocSizeOf, Serialize)]
+#[derive(Clone, Default, Deserialize, MallocSizeOf, Serialize)]
 pub struct KeyboardEvent {
     pub event: ::keyboard_types::KeyboardEvent,
+    /// Optional plain text supplied by the UI for this paste gesture only.
+    #[serde(default)]
+    pub paste_text: Option<String>,
+}
+
+impl std::fmt::Debug for KeyboardEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyboardEvent")
+            .field("event", &self.event)
+            .finish_non_exhaustive()
+    }
 }
 
 impl KeyboardEvent {
     pub fn new(keyboard_event: ::keyboard_types::KeyboardEvent) -> Self {
         Self {
             event: keyboard_event,
+            paste_text: None,
         }
     }
 
@@ -288,6 +300,8 @@ pub enum MouseButtonAction {
 
 #[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct MouseMoveEvent {
+    /// Relative displacement in CSS pixels while the pointer is locked.
+    pub movement: Option<(i32, i32)>,
     pub point: WebViewPoint,
     #[doc(hidden)]
     // An internal flag used to avoid refreshing the cursor in response to move
@@ -299,6 +313,7 @@ impl MouseMoveEvent {
     pub fn new(point: WebViewPoint) -> Self {
         Self {
             point,
+            movement: None,
             is_compatibility_event_for_touch: false,
         }
     }
@@ -307,6 +322,7 @@ impl MouseMoveEvent {
     pub fn new_compatibility_for_touch(point: WebViewPoint) -> Self {
         Self {
             point,
+            movement: None,
             is_compatibility_event_for_touch: true,
         }
     }

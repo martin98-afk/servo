@@ -8,6 +8,8 @@ interface MouseEvent : UIEvent {
     [Throws] constructor(DOMString typeArg, optional MouseEventInit mouseEventInitDict = {});
     readonly    attribute long           screenX;
     readonly    attribute long           screenY;
+    readonly    attribute long           movementX;
+    readonly    attribute long           movementY;
     readonly    attribute long           clientX;
     readonly    attribute long           clientY;
     readonly    attribute long           pageX;
@@ -31,6 +33,8 @@ interface MouseEvent : UIEvent {
 dictionary MouseEventInit : EventModifierInit {
     long           screenX = 0;
     long           screenY = 0;
+    long           movementX = 0;
+    long           movementY = 0;
     long           clientX = 0;
     long           clientY = 0;
     short          button = 0;

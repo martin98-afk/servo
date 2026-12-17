@@ -454,6 +454,7 @@ pub(crate) struct Document {
     node: Node,
     document_or_shadow_root: DocumentOrShadowRoot,
     window: Dom<Window>,
+    pointer_lock_element: MutNullableDom<Element>,
     implementation: MutNullableDom<DOMImplementation>,
     #[no_trace]
     content_type: Mime,
@@ -1214,6 +1215,7 @@ impl Document {
             ClientContextId::build(pipeline_id.namespace_id.0, pipeline_id.index.0.get());
 
         if activity != DocumentActivity::FullyActive {
+            self.set_pointer_lock(None);
             if !self.window_detached() {
                 self.window().suspend(cx);
             }
@@ -4268,7 +4270,32 @@ impl Document {
         &self.live_ranges
     }
 
+    pub(crate) fn pointer_lock_element(&self) -> Option<DomRoot<Element>> {
+        self.pointer_lock_element.get()
+    }
+
+    pub(crate) fn set_pointer_lock(&self, target: Option<&Element>) {
+        let was_locked = self.pointer_lock_element.get().is_some();
+        if !was_locked && target.is_none() {
+            return;
+        }
+        self.pointer_lock_element.set(target);
+        if was_locked != target.is_some() {
+            self.send_to_embedder(EmbedderMsg::NotifyPointerLockChanged(
+                self.webview_id(),
+                target.is_some(),
+            ));
+        }
+        self.owner_global()
+            .task_manager()
+            .dom_manipulation_task_source()
+            .queue_simple_event(self.upcast(), Atom::from("pointerlockchange"));
+    }
+
     pub(crate) fn gained_or_lost_system_focus(&self, cx: &mut JSContext, gained_focus: bool) {
+        if !gained_focus {
+            self.set_pointer_lock(None);
+        }
         let focus_handler = self.focus_handler();
         if !self.is_fully_active() || !focus_handler.has_focus() {
             return;
@@ -4473,6 +4500,7 @@ impl Document {
             document_or_shadow_root: DocumentOrShadowRoot::new(window),
             window: Dom::from_ref(window),
             has_browsing_context,
+            pointer_lock_element: Default::default(),
             implementation: Default::default(),
             content_type,
             last_modified,
@@ -5601,6 +5629,10 @@ impl Document {
         // Position requests made while the document was hidden resume once it becomes visible.
         if let Some(geolocation) = self.window.maybe_geolocation() {
             geolocation.handle_visibility_change(visibility_state);
+        }
+
+        if visibility_state == DocumentVisibilityState::Hidden {
+            self.set_pointer_lock(None);
         }
 
         // <https://www.w3.org/TR/gamepad/#handling-visibility-change>
@@ -7588,6 +7620,26 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
     /// <https://w3c.github.io/editing/docs/execCommand/#querycommandvalue()>
     fn QueryCommandValue(&self, cx: &mut JSContext, command_id: DOMString) -> DOMString {
         self.command_value_for_command(cx, command_id)
+    }
+
+    // https://w3c.github.io/pointerlock/
+    event_handler!(
+        pointerlockchange,
+        GetOnpointerlockchange,
+        SetOnpointerlockchange
+    );
+    event_handler!(
+        pointerlockerror,
+        GetOnpointerlockerror,
+        SetOnpointerlockerror
+    );
+
+    fn GetPointerLockElement(&self) -> Option<DomRoot<Element>> {
+        self.pointer_lock_element()
+    }
+
+    fn ExitPointerLock(&self) {
+        self.set_pointer_lock(None);
     }
 
     // https://fullscreen.spec.whatwg.org/#handler-document-onfullscreenerror

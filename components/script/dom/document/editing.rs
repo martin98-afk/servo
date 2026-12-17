@@ -112,6 +112,16 @@ impl Document {
         editing_context: &EditingContext,
         action: ClipboardAction,
     ) -> InputEventResult {
+        self.handle_clipboard_action_with_text(cx, editing_context, action, None)
+    }
+
+    fn handle_clipboard_action_with_text(
+        &self,
+        cx: &mut JSContext,
+        editing_context: &EditingContext,
+        action: ClipboardAction,
+        paste_text: Option<&str>,
+    ) -> InputEventResult {
         let clipboard_event_type = match action {
             ClipboardAction::Copy => ClipboardEventType::Copy,
             ClipboardAction::Cut => ClipboardEventType::Cut,
@@ -133,7 +143,8 @@ impl Document {
 
         // Step 2. Fire a clipboard event
         let event_target = editing_context.event_target();
-        let clipboard_event = self.fire_clipboard_event(cx, &event_target, clipboard_event_type);
+        let clipboard_event =
+            self.fire_clipboard_event(cx, &event_target, clipboard_event_type, paste_text);
 
         let event = clipboard_event.upcast::<Event>();
         if !event.DefaultPrevented() {
@@ -150,7 +161,7 @@ impl Document {
                         ));
                     }
                     // Step 3.2. Fire a clipboard event named clipboardchange
-                    self.fire_clipboard_event(cx, &event_target, ClipboardEventType::Change);
+                    self.fire_clipboard_event(cx, &event_target, ClipboardEventType::Change, None);
 
                     // This is how `true` is returned from this function.
                     event.mark_as_handled();
@@ -179,7 +190,12 @@ impl Document {
                         editing_context.remove_the_contents_of_the_selection(cx);
 
                         // Step 3.1.3. Fire a clipboard event named clipboardchange
-                        self.fire_clipboard_event(cx, &event_target, ClipboardEventType::Change);
+                        self.fire_clipboard_event(
+                            cx,
+                            &event_target,
+                            ClipboardEventType::Change,
+                            None,
+                        );
 
                         // Step 3.1.4. Queue tasks to fire any events that should fire due to
                         // the modification, see §5.3 Integration with other scripts and
@@ -191,9 +207,9 @@ impl Document {
                     }
                 },
                 ClipboardEventType::Paste => {
-                    if editing_context.has_selection_or_cursor() &&
-                        editing_context.pasting_enabled() &&
-                        let Some(text_content) = clipboard_event.text_content()
+                    if editing_context.has_selection_or_cursor()
+                        && editing_context.can_insert_paste()
+                        && let Some(text_content) = clipboard_event.text_content()
                     {
                         let canceled =
                             editing_context.fire_paste_beforeinput_event(cx, &text_content);
@@ -240,7 +256,7 @@ impl Document {
                     }
 
                     // Step 4.2 Fire a clipboard event named clipboardchange
-                    self.fire_clipboard_event(cx, &event_target, ClipboardEventType::Change);
+                    self.fire_clipboard_event(cx, &event_target, ClipboardEventType::Change, None);
                 },
                 // Step 4.1 Return false.
                 ClipboardEventType::Paste => (),
@@ -259,6 +275,7 @@ impl Document {
         cx: &mut JSContext,
         target: &EventTarget,
         clipboard_event_type: ClipboardEventType,
+        paste_text: Option<&str>,
     ) -> DomRoot<ClipboardEvent> {
         let clipboard_event = ClipboardEvent::new(
             cx,
@@ -288,13 +305,18 @@ impl Document {
                 drag_data_store.set_mode(Mode::ReadWrite);
             },
             ClipboardEventType::Paste => {
-                let (callback, receiver) =
-                    GenericCallback::new_blocking().expect("Could not create callback");
-                self.send_to_embedder(EmbedderMsg::GetClipboardText(self.webview_id(), callback));
-                let text_contents = receiver
-                    .recv()
-                    .map(Result::unwrap_or_default)
-                    .unwrap_or_default();
+                let text_contents = paste_text.map(str::to_owned).unwrap_or_else(|| {
+                    let (callback, receiver) =
+                        GenericCallback::new_blocking().expect("Could not create callback");
+                    self.send_to_embedder(EmbedderMsg::GetClipboardText(
+                        self.webview_id(),
+                        callback,
+                    ));
+                    receiver
+                        .recv()
+                        .map(Result::unwrap_or_default)
+                        .unwrap_or_default()
+                });
 
                 // Step 7.1.1
                 drag_data_store.set_mode(Mode::ReadOnly);
@@ -661,6 +683,19 @@ impl EditingContext {
         self.copying_enabled() && self.pasting_enabled()
     }
 
+    fn can_insert_paste(&self) -> bool {
+        match self {
+            EditingContext::TextControl(_) => self.pasting_enabled(),
+            EditingContext::Document(_) => {
+                servo_config::pref!(dom_exec_command_enabled)
+                    && self
+                        .event_target()
+                        .downcast::<Node>()
+                        .is_some_and(Node::is_editable_or_editing_host)
+            },
+        }
+    }
+
     pub(crate) fn pasting_enabled(&self) -> bool {
         match self {
             EditingContext::TextControl(element) => {
@@ -724,8 +759,11 @@ impl EditingContext {
                     .text_control_element()
                     .insert_content(cx, text_content);
             },
-            EditingContext::Document(..) => {
-                // TODO(mrobinson): Add support for integration with contenteditable.
+            EditingContext::Document(document) => {
+                // The editing command validates the selection and fires cancellable
+                // beforeinput and input events on the affected editing host.
+                document
+                    .perform_editing_action(cx, &EditingAction::InsertText(text_content.into()));
             },
         }
     }
@@ -761,6 +799,15 @@ impl EditingContext {
     }
 
     pub(crate) fn perform_editing_action(&self, cx: &mut JSContext, action: EditingAction) -> bool {
+        self.perform_keyboard_action(cx, action, None)
+    }
+
+    pub(crate) fn perform_keyboard_action(
+        &self,
+        cx: &mut JSContext,
+        action: EditingAction,
+        paste_text: Option<&str>,
+    ) -> bool {
         if let Some(node) = self.event_target().downcast::<Node>() {
             // A previous event listener, such as keydown or beforeinput, might have
             // hidden the event target. So we should re-check the layout and see if
@@ -778,7 +825,7 @@ impl EditingContext {
         if let EditingAction::Clipboard(clipboard_action) = action {
             return self
                 .document()
-                .handle_clipboard_action(cx, self, clipboard_action)
+                .handle_clipboard_action_with_text(cx, self, clipboard_action, paste_text)
                 .contains(InputEventResult::Consumed);
         }
 

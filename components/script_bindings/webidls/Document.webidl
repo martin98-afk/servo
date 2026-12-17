@@ -208,6 +208,13 @@ partial interface Document {
   attribute EventHandler onfullscreenerror;
 };
 
+partial interface Document {
+  [Pref="dom_pointer_lock_enabled"] readonly attribute Element? pointerLockElement;
+  [Pref="dom_pointer_lock_enabled"] undefined exitPointerLock();
+  [Pref="dom_pointer_lock_enabled"] attribute EventHandler onpointerlockchange;
+  [Pref="dom_pointer_lock_enabled"] attribute EventHandler onpointerlockerror;
+};
+
 Document includes DocumentOrShadowRoot;
 
 // https://drafts.csswg.org/cssom-view/#extensions-to-the-document-interface

@@ -92,7 +92,7 @@ use crate::dom::bindings::cell::AtomicSafeBorrowMut;
 use crate::dom::bindings::codegen::Bindings::AttrBinding::AttrMethods;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::ElementBinding::{
-    ElementMethods, FullscreenOptions, GetHTMLOptions, ScrollIntoViewContainer,
+    ElementMethods, FullscreenOptions, GetHTMLOptions, PointerLockOptions, ScrollIntoViewContainer,
     ScrollLogicalPosition, ShadowRootInit,
 };
 use crate::dom::bindings::codegen::Bindings::EventHandlerBinding::EventHandlerNonNull;
@@ -1153,8 +1153,9 @@ impl Element {
         // > - element is connected.
         // > - element’s node document is allowed to use the "fullscreen" feature.
         // > - element namespace is not the HTML namespace, or element's popover visibility state is hidden.
-        self.is_connected() &&
-            self.owner_document()
+        self.is_connected()
+            && self
+                .owner_document()
                 .overlay_handler()
                 .is_allowed_to_use_fullscreen() &&
             (*self.namespace() != ns!(html) || !self.popover_visibility_state_showing())
@@ -3155,8 +3156,9 @@ impl Element {
         // be a bit smarter. For instance, maybe only returning true if any mutation
         // observer is installed on an inclusive ancestor and only if it has an observer
         // with the attribute filter set to include `style`.
-        self.owner_window().get_exists_mut_observer() ||
-            self.get_custom_element_definition()
+        self.owner_window().get_exists_mut_observer()
+            || self
+                .get_custom_element_definition()
                 .is_some_and(|custom_element_definition| {
                     custom_element_definition.has_attribute_changed_callback()
                 })
@@ -4545,6 +4547,45 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         }
     }
 
+    /// <https://w3c.github.io/pointerlock/#dom-element-requestpointerlock>
+    fn RequestPointerLock(
+        &self,
+        cx: &mut CurrentRealm,
+        options: &PointerLockOptions,
+    ) -> RootedPromise {
+        let promise = Promise::new_in_realm(cx);
+        let document = self.owner_document();
+        let window = document.window();
+        // Capture is scoped to the focused top-level browsing context. Nested
+        // contexts require cross-pipeline coordination and sandbox checks.
+        let error = if !self.is_connected() || !document.HasFocus() || document.Hidden() {
+            Some(Error::WrongDocument(None))
+        } else if !document.active_sandboxing_flag_set().is_empty()
+            || window.parent_info().is_some()
+            || self.upcast::<Node>().containing_shadow_root().is_some()
+        {
+            Some(Error::NotAllowed(None))
+        } else if document.pointer_lock_element().is_none() && !window.has_transient_activation() {
+            Some(Error::NotAllowed(None))
+        } else if options.unadjustedMovement {
+            Some(Error::NotSupported(None))
+        } else {
+            None
+        };
+        if let Some(error) = error {
+            self.owner_global()
+                .task_manager()
+                .dom_manipulation_task_source()
+                .queue_simple_event(document.upcast(), Atom::from("pointerlockerror"));
+            promise.reject_error(cx, error);
+        } else {
+            window.consume_user_activation();
+            document.set_pointer_lock(Some(self));
+            promise.resolve_native(cx, &());
+        }
+        promise
+    }
+
     /// <https://fullscreen.spec.whatwg.org/#dom-element-requestfullscreen>
     fn RequestFullscreen(
         &self,
@@ -4748,7 +4789,9 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
         // Step 3. If this method is invoked while the document has a locked element
         // (pointerLockElement), throw an "InvalidStateError" DOMException.
-        // TODO: Implement when pointer lock is supported.
+        if document.pointer_lock_element().is_some() {
+            return Err(Error::InvalidState(None));
+        }
 
         // Step 4/5. If the pointer is not in the active buttons state or the element's
         // node document is not the active document of the pointer, then terminate these
@@ -5532,6 +5575,10 @@ impl VirtualMethods for Element {
     }
 
     fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {
+        let document = self.owner_document();
+        if document.pointer_lock_element().as_deref() == Some(self) {
+            document.set_pointer_lock(None);
+        }
         self.super_type().unwrap().unbind_from_tree(cx, context);
 
         // These are the node removal steps from:

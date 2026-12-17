@@ -185,6 +185,7 @@ pub struct Preferences {
     // feature: CSS Font Loading API | #29376 | Web/API/CSS_Font_Loading_API
     pub dom_fontface_enabled: bool,
     pub dom_fullscreen_test: bool,
+    pub dom_pointer_lock_enabled: bool,
     // feature: Gamepad API | #10977 | Web/API/Gamepad_API
     pub dom_gamepad_enabled: bool,
     // feature: Geolocation API | #38903 | Web/API/Geolocation_API
@@ -488,6 +489,7 @@ impl Preferences {
             dom_exec_command_enabled: false,
             dom_fontface_enabled: false,
             dom_fullscreen_test: false,
+            dom_pointer_lock_enabled: false,
             dom_gamepad_enabled: true,
             dom_geolocation_enabled: false,
             dom_geolocation_test_position_enabled: false,
