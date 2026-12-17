@@ -3,12 +3,13 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::realm::CurrentRealm;
-use js::rust::HandleObject;
+use js::rust::{HandleObject, HandleValue};
 use rustc_hash::FxHashMap;
 use script_bindings::cell::DomRefCell;
 use script_bindings::domstring::TracedDOMString;
@@ -43,6 +44,7 @@ use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::mediastream::MediaStream;
 use crate::dom::mediastreamtrack::MediaStreamTrack;
+use crate::dom::promise::promisenativehandler::{Callback, PromiseNativeHandler};
 use crate::dom::rtcdatachannel::RTCDataChannel;
 use crate::dom::rtcdatachannelevent::RTCDataChannelEvent;
 use crate::dom::rtcicecandidate::RTCIceCandidate;
@@ -64,8 +66,14 @@ pub(crate) struct RTCPeerConnection {
     configuration: DomRefCell<Option<RTCConfiguration>>,
     /// <https://w3c.github.io/webrtc-pc/#dfn-isclosed>
     is_closed: Cell<bool>,
+    /// <https://w3c.github.io/webrtc-pc/#dfn-operations>
+    operations: DomRefCell<VecDeque<ChainedOperation>>,
+    /// <https://w3c.github.io/webrtc-pc/#dfn-updatenegotiationneededflagonemptychain>
+    update_negotiation_needed_flag_on_empty_chain: Cell<bool>,
     /// <https://w3c.github.io/webrtc-pc/#dfn-lastcreatedoffer>
     last_created_offer: DomRefCell<TracedDOMString>,
+    /// <https://w3c.github.io/webrtc-pc/#dfn-lastcreatedanswer>
+    last_created_answer: DomRefCell<TracedDOMString>,
     /// <https://w3c.github.io/webrtc-pc/#dfn-signalingstate>
     signaling_state: Cell<RTCSignalingState>,
     /// <https://w3c.github.io/webrtc-pc/#dfn-iceconnectionstate>
@@ -173,7 +181,10 @@ impl RTCPeerConnection {
             controller: DomRefCell::new(None),
             configuration: DomRefCell::new(None),
             is_closed: Cell::new(false),
+            operations: DomRefCell::new(VecDeque::new()),
+            update_negotiation_needed_flag_on_empty_chain: Cell::new(false),
             last_created_offer: DomRefCell::new(TracedDOMString::default()),
+            last_created_answer: DomRefCell::new(TracedDOMString::default()),
             signaling_state: Cell::new(RTCSignalingState::Stable),
             ice_connection_state: Cell::new(RTCIceConnectionState::New),
             ice_gathering_state: Cell::new(RTCIceGatheringState::New),
@@ -201,6 +212,98 @@ impl RTCPeerConnection {
         *peer_connection.controller.safe_borrow_mut(cx) =
             Some(ServoMedia::get().create_webrtc(signaller));
         peer_connection
+    }
+
+    /// <https://w3c.github.io/webrtc-pc/#chain-an-asynchronous-operation>
+    fn chain_operation(&self, cx: &mut CurrentRealm, operation: Operation) -> RootedPromise {
+        // Step 1. Let connection be the RTCPeerConnection object.
+
+        // Step 2. If connection.[[IsClosed]] is true, return a promise rejected with a newly
+        // created InvalidStateError.
+        if self.is_closed.get() {
+            let promise = Promise::new_in_realm(cx);
+            promise.reject_error(cx, Error::InvalidState(Some("Connection is closed".into())));
+            return promise;
+        }
+
+        // Step 3. Let operation be the operation to be chained.
+
+        // Step 4. Let p be a new promise.
+        let promise = Promise::new_in_realm(cx);
+
+        // Prepare promise handlers performing Step 7.4, and append them to p.
+        rooted!(&in(cx) let mut chained_promise_fulfillment_handler =
+            Some(ChainedPromiseHandler {
+                connection: Dom::from_ref(self),
+            })
+        );
+        rooted!(&in(cx) let mut chained_promise_rejection_handler =
+            Some(ChainedPromiseHandler {
+                connection: Dom::from_ref(self),
+            })
+        );
+        let chained_promise_handler = PromiseNativeHandler::new(
+            cx,
+            &self.global(),
+            chained_promise_fulfillment_handler
+                .take()
+                .map(|handler| Box::new(handler) as Box<_>),
+            chained_promise_rejection_handler
+                .take()
+                .map(|handler| Box::new(handler) as Box<_>),
+        );
+        promise.append_native_handler(cx, &chained_promise_handler);
+
+        // Prepare promise handlers performing Step 7.1 to 7.3, for the promise returned by the
+        // operation.
+        rooted!(&in(cx) let mut operation_promise_fulfillment_handler =
+            Some(OperationPromiseFulfillmentHandler {
+                connection: Dom::from_ref(self),
+                promise: promise.to_traced(),
+            })
+        );
+        rooted!(&in(cx) let mut operation_promise_rejection_handler =
+            Some(OperationPromiseRejectionHandler {
+                connection: Dom::from_ref(self),
+                promise: promise.to_traced(),
+            })
+        );
+        let operation_promise_handler = PromiseNativeHandler::new(
+            cx,
+            &self.global(),
+            operation_promise_fulfillment_handler
+                .take()
+                .map(|handler| Box::new(handler) as Box<_>),
+            operation_promise_rejection_handler
+                .take()
+                .map(|handler| Box::new(handler) as Box<_>),
+        );
+
+        // Step 5. Append operation to [[Operations]].
+        self.operations
+            .safe_borrow_mut(cx.no_gc())
+            .push_back(ChainedOperation {
+                connection: Dom::from_ref(self),
+                operation,
+                promise_handler: Dom::from_ref(&operation_promise_handler),
+            });
+
+        // Step 6. If the length of [[Operations]] is exactly 1, execute operation.
+        //
+        // NOTE: The operation moved into [[Operations]] in Step 5. To execute it, we retrieve it
+        // back from [[Operations]].
+        let operations = self.operations.borrow();
+        if operations.len() == 1 &&
+            let Some(operation) = operations.front().map(|operation| operation.root())
+        {
+            operation.execute(cx);
+        }
+
+        // Step 7 is implemented as OperationPromiseFulfillmentHandler,
+        // OperationPromiseRejectionHandler and ChainedPromiseHandler.
+
+        // Step 8. Return p.
+        promise
     }
 
     /// <https://w3c.github.io/webrtc-pc/#set-the-configuration>
@@ -519,7 +622,11 @@ impl RTCPeerConnection {
     }
 
     /// <https://w3c.github.io/webrtc-pc/#dfn-creating-an-offer>
-    fn create_offer(&self, cx: &mut CurrentRealm) -> RootedPromise {
+    fn create_offer(
+        &self,
+        cx: &mut CurrentRealm,
+        promise_handler: &PromiseNativeHandler,
+    ) -> RootedPromise {
         // Step 1. If connection.[[SignalingState]] is neither "stable" nor "have-local-offer",
         // return a promise rejected with a newly created InvalidStateError.
         if !matches!(
@@ -527,6 +634,7 @@ impl RTCPeerConnection {
             RTCSignalingState::Stable | RTCSignalingState::Have_local_offer
         ) {
             let promise = Promise::new_in_realm(cx);
+            promise.append_native_handler(cx, promise_handler);
             promise.reject_error(cx,Error::InvalidState(Some(
                 "The connection.[[SignalingState]] is neither \"stable\" nor \"have-local-offer\""
                     .into()
@@ -536,6 +644,7 @@ impl RTCPeerConnection {
 
         // Step 2. Let p be a new promise.
         let promise = Promise::new_in_realm(cx);
+        promise.append_native_handler(cx, promise_handler);
 
         // Step 3. In parallel, begin the in-parallel steps to create an offer given connection and
         // p.
@@ -626,33 +735,122 @@ impl RTCPeerConnection {
             }));
     }
 
-    fn create_answer(&self) {
-        let generation = self.offer_answer_generation.get();
-        let task_source = self
+    /// <https://w3c.github.io/webrtc-pc/#dfn-creating-an-answer>
+    fn create_answer(
+        &self,
+        cx: &mut CurrentRealm,
+        promise_handler: &PromiseNativeHandler,
+    ) -> RootedPromise {
+        // Step 1. If connection.[[SignalingState]] is neither "have-remote-offer" nor
+        // "have-local-pranswer", return a promise rejected with a newly created InvalidStateError.
+        if !matches!(
+            self.signaling_state.get(),
+            RTCSignalingState::Have_remote_offer | RTCSignalingState::Have_local_pranswer
+        ) {
+            let promise = Promise::new_in_realm(cx);
+            promise.append_native_handler(cx, promise_handler);
+            promise.reject_error(
+                cx,
+                Error::InvalidState(Some(
+                    "The connection.[[SignalingState]] is neither \"Have_remote_offer\" nor \
+                    \"have-local-pranswer\""
+                        .into(),
+                )),
+            );
+            return promise;
+        }
+
+        // Step 2. Let p be a new promise.
+        let promise = Promise::new_in_realm(cx);
+        promise.append_native_handler(cx, promise_handler);
+
+        // Step 3. In parallel, begin the in-parallel steps to create an answer given connection and
+        // p.
+        let trusted_connection = Trusted::new(self);
+        let trusted_promise = TrustedPromise::new(&promise);
+        self.global().task_manager().networking_task_source().queue(
+            task!(create_answer_in_parallel: move |cx| {
+                let connection = trusted_connection.root();
+                let promise = trusted_promise.root(cx);
+                connection.create_answer_in_parallel(cx, promise);
+            }),
+        );
+
+        // Step 4. Return p.
+        promise
+    }
+
+    /// <https://w3c.github.io/webrtc-pc/#dfn-in-parallel-steps-to-create-an-answer>
+    fn create_answer_in_parallel(&self, _cx: &mut JSContext, promise: RootedPromise) {
+        // TODO:
+        // Step 1. If connection was not constructed with a set of certificates, and one has not yet
+        // been generated, wait for it to be generated.
+        // Step 2. Inspect the answerer's system state to determine the currently available
+        // resources as necessary for generating the answer, as described in [RFC9429] (section
+        // 4.1.9.).
+        // Step 3. If this inspection failed for any reason, reject p with a newly created
+        // OperationError and abort these steps.
+
+        // Step 4. Queue a task that runs the final steps to create an answer given p.
+        let trusted_connection = Trusted::new(self);
+        let trusted_promise = TrustedPromise::new(&promise);
+        self.global().task_manager().networking_task_source().queue(
+            task!(create_answer_final: move |cx| {
+                let connection = trusted_connection.root();
+                let promise = trusted_promise.root(cx);
+                connection.create_answer_final(cx, promise);
+            }),
+        );
+    }
+
+    /// <https://w3c.github.io/webrtc-pc/#dfn-final-steps-to-create-an-answer>
+    fn create_answer_final(&self, cx: &mut JSContext, promise: RootedPromise) {
+        // Step 1. If connection.[[IsClosed]] is true, then abort these steps.
+        if self.is_closed.get() {
+            return;
+        }
+
+        // TODO:
+        // Step 2. If connection was modified in such a way that additional inspection of the
+        // answerer's system state is necessary, then in parallel begin the in-parallel steps to
+        // create an answer again given connection and p, and abort these steps.
+
+        // Step 3. Given the information that was obtained from previous inspection and the current
+        // state of connection and its RTCRtpTransceivers, generate an SDP answer, sdpString, as
+        // described in [RFC9429] (section 5.3.).
+        let trusted_connection = Trusted::new(self);
+        let trusted_promise = TrustedPromise::from(&promise);
+        let networking_task_source = self
             .global()
             .task_manager()
             .networking_task_source()
             .to_sendable();
-        let this = Trusted::new(self);
         self.controller
-            .borrow_mut()
+            .safe_borrow_mut(cx)
             .as_ref()
-            .unwrap()
-            .create_answer(Box::new(move |desc: SessionDescription| {
-                task_source.queue(task!(answer_created: move |cx| {
-                    let this = this.root();
-                    if this.offer_answer_generation.get() != generation {
-                        // the state has changed since we last created the offer,
-                        // create a fresh one
-                        this.create_answer();
-                    } else {
-                        let init: RTCSessionDescriptionInit = desc.convert();
-                        for promise in this.answer_promises.borrow().iter() {
-                            promise.resolve_native(cx, &init);
-                        }
-                        this.answer_promises.safe_borrow_mut(cx.no_gc()).clear();
-                    }
-                }));
+            .expect("RTCPeerConnection should have a WebRtcController")
+            .create_answer(Box::new(move |session_description| {
+                networking_task_source.queue(task!(created_answer_at_backend: move |cx| {
+                    let connection = trusted_connection.root();
+                    let promise = trusted_promise.root(cx);
+
+                    // TODO: Sub-steps of Step 3.
+
+                    // Step 4. Let answer be a newly created RTCSessionDescriptionInit dictionary
+                    // with its type member initialized to the string "answer" and its sdp member
+                    // initialized to sdpString.
+                    let answer = RTCSessionDescriptionInit {
+                        type_: RTCSdpType::Answer,
+                        sdp: session_description.sdp.clone().into(),
+                    };
+
+                    // Step 5. Set the [[LastCreatedAnswer]] internal slot to sdpString.
+                    *connection.last_created_answer.safe_borrow_mut(cx) =
+                        session_description.sdp.into();
+
+                    // Step 6. Resolve p with answer.
+                    promise.resolve_native(cx, &answer);
+                }))
             }));
     }
 }
@@ -831,35 +1029,24 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
 
         // Step 3. Return the result of chaining the result of creating an offer with connection to
         // connection's operations chain.
-        //
-        // FIXME: We have not yet implemented the mechanism of chaining operations. For now, we
-        // directly call the "creating an offer" algorithm.
-        self.create_offer(cx)
+        self.chain_operation(cx, Operation::CreateOffer)
     }
 
-    /// <https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-createoffer>
-    fn CreateAnswer(
-        &self,
-        current_realm: &mut CurrentRealm,
-        _options: &RTCAnswerOptions,
-    ) -> RootedPromise {
-        let p = Promise::new_in_realm(current_realm);
+    /// <https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-createanswer>
+    fn CreateAnswer(&self, cx: &mut CurrentRealm, _options: &RTCAnswerOptions) -> RootedPromise {
+        // Step 1. Let connection be the RTCPeerConnection object on which the method was invoked.
+
+        // Step 2. If connection.[[IsClosed]] is true, return a promise rejected with a newly
+        // created InvalidStateError.
         if self.is_closed.get() {
-            p.reject_error(current_realm, Error::InvalidState(None));
-            return p;
+            let promise = Promise::new_in_realm(cx);
+            promise.reject_error(cx, Error::InvalidState(Some("Connection is closed".into())));
+            return promise;
         }
-        self.answer_promises
-            .safe_borrow_mut(current_realm.no_gc())
-            .push(p.to_traced());
-        self.create_answer();
 
-        // FIXME: Remove this promise rejection when implementing the backend part of this method.
-        p.reject_error(
-            current_realm,
-            Error::NotSupported(Some("Not supported this method".into())),
-        );
-
-        p
+        // Step 3. Return the result of chaining the result of creating an answer with connection to
+        // connection's operations chain.
+        self.chain_operation(cx, Operation::CreateAnswer)
     }
 
     /// <https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-localdescription>
@@ -1117,5 +1304,152 @@ impl Convert<RTCSignalingState> for SignalingState {
             SignalingState::HaveRemotePranswer => RTCSignalingState::Have_remote_pranswer,
             SignalingState::Closed => RTCSignalingState::Closed,
         }
+    }
+}
+
+#[derive(Clone, JSTraceable, MallocSizeOf)]
+enum Operation {
+    /// <https://w3c.github.io/webrtc-pc/#dfn-creating-an-offer>
+    CreateOffer,
+    /// <https://w3c.github.io/webrtc-pc/#dfn-creating-an-answer>
+    CreateAnswer,
+}
+
+#[derive(Clone, JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+struct ChainedOperation {
+    connection: Dom<RTCPeerConnection>,
+    operation: Operation,
+    promise_handler: Dom<PromiseNativeHandler>,
+}
+
+impl ChainedOperation {
+    fn root(&self) -> RootedOperation {
+        RootedOperation {
+            connection: DomRoot::from_ref(&self.connection),
+            operation: self.operation.clone(),
+            promise_handler: DomRoot::from_ref(&self.promise_handler),
+        }
+    }
+}
+
+struct RootedOperation {
+    connection: DomRoot<RTCPeerConnection>,
+    operation: Operation,
+    promise_handler: DomRoot<PromiseNativeHandler>,
+}
+
+impl RootedOperation {
+    fn execute(&self, cx: &mut CurrentRealm) -> RootedPromise {
+        // NOTE: Remember to append `&self.promise_handler` to the returned promise. If the returned
+        // promise is created in other functions called from here, remember to pass down the handler
+        // so that those functions can append the handler to their returned promises.
+        match &self.operation {
+            // <https://w3c.github.io/webrtc-pc/#dfn-creating-an-offer>
+            Operation::CreateOffer => self.connection.create_offer(cx, &self.promise_handler),
+            // <https://w3c.github.io/webrtc-pc/#dfn-creating-an-answer>
+            Operation::CreateAnswer => self.connection.create_answer(cx, &self.promise_handler),
+        }
+    }
+}
+
+#[derive(JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+struct OperationPromiseFulfillmentHandler {
+    connection: Dom<RTCPeerConnection>,
+    promise: TracedPromise,
+}
+
+impl js::gc::Rootable for OperationPromiseFulfillmentHandler {}
+
+impl Callback for OperationPromiseFulfillmentHandler {
+    // Step 7.1 and 7.2 of <https://w3c.github.io/webrtc-pc/#chain-an-asynchronous-operation>
+    fn callback(&self, cx: &mut CurrentRealm, v: HandleValue) {
+        // Step 7.1. If connection.[[IsClosed]] is true, abort these steps.
+        if self.connection.is_closed.get() {
+            return;
+        }
+
+        // Step 7.2. If the promise returned by operation was fulfilled with a value, fulfill p with
+        // that value.
+        self.promise.resolve(cx, v)
+    }
+}
+
+#[derive(JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+struct OperationPromiseRejectionHandler {
+    connection: Dom<RTCPeerConnection>,
+    promise: TracedPromise,
+}
+
+impl js::gc::Rootable for OperationPromiseRejectionHandler {}
+
+impl Callback for OperationPromiseRejectionHandler {
+    // Step 7.1 and 7.3 of <https://w3c.github.io/webrtc-pc/#chain-an-asynchronous-operation>
+    fn callback(&self, cx: &mut CurrentRealm, v: HandleValue) {
+        // Step 7.1. If connection.[[IsClosed]] is true, abort these steps.
+        if self.connection.is_closed.get() {
+            return;
+        }
+
+        // Step 7.3. If the promise returned by operation was rejected with a value, reject p with
+        // that value.
+        self.promise.reject(cx, v)
+    }
+}
+
+#[derive(JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+struct ChainedPromiseHandler {
+    connection: Dom<RTCPeerConnection>,
+}
+
+impl js::gc::Rootable for ChainedPromiseHandler {}
+
+impl Callback for ChainedPromiseHandler {
+    // Step 7.4 of <https://w3c.github.io/webrtc-pc/#chain-an-asynchronous-operation>
+    fn callback(&self, cx: &mut CurrentRealm, _v: HandleValue) {
+        // Step 7.4.1. If connection.[[IsClosed]] is true, abort these steps.
+        if self.connection.is_closed.get() {
+            return;
+        }
+
+        // Step 7.4.2. Remove the first element of [[Operations]].
+        self.connection
+            .operations
+            .safe_borrow_mut(cx.no_gc())
+            .pop_front();
+
+        // Step 7.4.3. If [[Operations]] is non-empty, execute the operation represented by the
+        // first element of [[Operations]], and abort these steps.
+        if let Some(operation) = self
+            .connection
+            .operations
+            .borrow()
+            .front()
+            .map(|operation| operation.root())
+        {
+            operation.execute(cx);
+            return;
+        }
+
+        // Step 7.4.4. If connection.[[UpdateNegotiationNeededFlagOnEmptyChain]] is false, abort
+        // these steps.
+        if !self
+            .connection
+            .update_negotiation_needed_flag_on_empty_chain
+            .get()
+        {
+            return;
+        }
+
+        // Step 7.4.5. Set connection.[[UpdateNegotiationNeededFlagOnEmptyChain]] to false.
+        self.connection
+            .update_negotiation_needed_flag_on_empty_chain
+            .set(false);
+
+        // TODO:
+        // Step 7.4.6. Update the negotiation-needed flag for connection.
     }
 }

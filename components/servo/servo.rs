@@ -6,6 +6,7 @@ use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::cmp::max;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use accesskit::ActionRequest;
@@ -297,6 +298,9 @@ struct ServoInner {
     /// Geolocation watches that have been handed to a GeolocationDelegate grouped by the pipeline
     /// that asked for them.
     geolocation_watches: RefCell<FxHashMap<PipelineId, Vec<GeolocationWatchId>>>,
+    /// This thread needs to be joined when exiting to prevent us initializing the RNG
+    /// during shutdown, which caused aborts.
+    tls_prewarm_thread: Option<JoinHandle<()>>,
 }
 
 impl ServoInner {
@@ -401,6 +405,7 @@ impl ServoInner {
         }
 
         self.paint.borrow_mut().perform_updates();
+        self.run_pending_paint_callbacks();
         self.resend_accessibility_root_nodes_for_viewport_changes();
         self.send_new_frame_ready_messages();
         self.handle_delegate_errors();
@@ -411,6 +416,14 @@ impl ServoInner {
         }
 
         true
+    }
+
+    /// Calls the callbacks that [`Paint`] queued while it was borrowed.
+    fn run_pending_paint_callbacks(&self) {
+        let pending_paint_callbacks = self.paint.borrow().take_pending_callbacks();
+        for callback in pending_paint_callbacks {
+            callback();
+        }
     }
 
     /// Resend the root accessibility node for any [`WebView`] whose viewport geometry changed
@@ -1000,6 +1013,9 @@ impl Drop for ServoInner {
         while self.spin_event_loop() {
             std::thread::sleep(Duration::from_micros(500));
         }
+        if let Some(join_handle) = self.tls_prewarm_thread.take() {
+            let _ = join_handle.join();
+        }
     }
 }
 
@@ -1154,7 +1170,7 @@ impl Servo {
             private_storage_threads.clone(),
         );
 
-        net::connector::prewarm_tls();
+        let tls_prewarm_thread = net::connector::prewarm_tls();
 
         #[cfg(feature = "multiprocess")]
         if opts::get().multiprocess {
@@ -1192,6 +1208,7 @@ impl Servo {
             pending_handled_input_events: Default::default(),
             event_loop_waker,
             geolocation_watches: Default::default(),
+            tls_prewarm_thread,
         }))
     }
 
@@ -1276,6 +1293,10 @@ impl Servo {
 
     pub(crate) fn paint_mut<'a>(&'a self) -> RefMut<'a, Paint> {
         self.0.paint.borrow_mut()
+    }
+
+    pub(crate) fn run_pending_paint_callbacks(&self) {
+        self.0.run_pending_paint_callbacks();
     }
 
     pub(crate) fn event_loop_waker(&self) -> &dyn EventLoopWaker {
