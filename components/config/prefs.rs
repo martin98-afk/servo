@@ -489,7 +489,7 @@ impl Preferences {
             dom_exec_command_enabled: false,
             dom_fontface_enabled: false,
             dom_fullscreen_test: false,
-            dom_pointer_lock_enabled: false,
+            dom_pointer_lock_enabled: true,
             dom_gamepad_enabled: true,
             dom_geolocation_enabled: false,
             dom_geolocation_test_position_enabled: false,
