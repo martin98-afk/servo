@@ -423,6 +423,9 @@ pub(crate) fn map_backend_error_to_dom_error(error: BackendError) -> Error {
             quota: None,
             requested: None,
         },
+        BackendError::Constraint => Error::Constraint(Some(
+            "A unique constraint was violated".to_owned(),
+        )),
         BackendError::DbErr(details) => {
             Error::Operation(Some(format!("IndexedDB open failed: {details}")))
         },

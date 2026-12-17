@@ -339,6 +339,7 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
                 AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
                     callback,
                     key_range: range,
+                    index_name: None,
                 })
             },
             Some(request),
@@ -433,6 +434,7 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
                 AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
                     callback,
                     key_range: range,
+                    index_name: None,
                 })
             },
             Some(request),
@@ -579,6 +581,7 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
                 AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
                     callback,
                     key_range: range,
+                    index_name: None,
                 })
             },
             Some(request),
@@ -665,6 +668,7 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
                 "Failed to serialize cloned value".to_owned(),
             )));
         };
+        let index_keys = effective_object_store.compute_index_keys(cx, cloned_js_value.handle())?;
 
         // Step 10. Let operation be an algorithm to run store a record into an object store with
         // this's effective object store, clone, this's effective key, and false.
@@ -680,6 +684,7 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
                     value: serialized_value,
                     should_overwrite: true,
                     key_generator_current_number: None,
+                    index_keys,
                 })
             },
             None,

@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{GenericSend, SendError};
 use storage_traits::indexeddb::{
     AsyncOperation, AsyncReadOnlyOperation, BackendError, BackendResult, IndexedDBKeyType,
-    IndexedDBRecord, IndexedDBThreadMsg, IndexedDBTxnMode, PutItemResult, SyncOperation,
+    IndexedDBRecord, IndexedDBRecordList, IndexedDBThreadMsg, IndexedDBTxnMode, PutItemResult,
+    SyncOperation,
 };
 use stylo_atoms::Atom;
 
@@ -39,6 +40,7 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::indexeddb::idbcursor::{IterationParam, iterate_cursor};
 use crate::dom::indexeddb::idbcursorwithvalue::IDBCursorWithValue;
 use crate::dom::indexeddb::idbobjectstore::IDBObjectStore;
+use crate::dom::indexeddb::idbrecord::IDBRecord;
 use crate::dom::indexeddb::idbtransaction::IDBTransaction;
 use crate::dom::indexeddb::key::key_type_to_jsval;
 use crate::realms::enter_auto_realm;
@@ -57,6 +59,7 @@ pub enum IdbResult {
     Values(Vec<Vec<u8>>),
     Count(u64),
     Iterate(Vec<IndexedDBRecord>),
+    Records(Vec<IndexedDBRecord>),
     Error(Error),
     None,
 }
@@ -97,6 +100,12 @@ impl From<PutItemResult> for IdbResult {
 impl From<Vec<IndexedDBRecord>> for IdbResult {
     fn from(value: Vec<IndexedDBRecord>) -> Self {
         Self::Iterate(value)
+    }
+}
+
+impl From<IndexedDBRecordList> for IdbResult {
+    fn from(value: IndexedDBRecordList) -> Self {
+        Self::Records(value.0)
     }
 }
 
@@ -166,6 +175,13 @@ impl RequestListener {
         let cx: &mut JSContext = &mut realm;
         rooted!(&in(cx) let mut answer = UndefinedValue());
 
+        // Map the backend error to a DOM error before `result` is consumed below.
+        let backend_error = match &result {
+            Err(BackendError::Constraint) => Some(Error::Constraint(Some(
+                "A unique constraint was violated".to_owned(),
+            ))),
+            _ => None,
+        };
         if let Ok(data) = result {
             match data {
                 IdbResult::Key(key) => key_type_to_jsval(cx, &key, answer.handle_mut()),
@@ -207,6 +223,43 @@ impl RequestListener {
                             );
                             return;
                         };
+                    }
+                    values.to_jsval(cx, answer.handle_mut());
+                },
+                IdbResult::Records(records) => {
+                    rooted!(&in(cx) let mut values = vec![JSVal::default(); records.len()]);
+                    for (i, record) in records.into_iter().enumerate() {
+                        rooted!(&in(cx) let mut value = UndefinedValue());
+                        let result = postcard::from_bytes(&record.value)
+                            .map_err(|e| {
+                                Error::Data(Some(format!(
+                                    "Failed to deserialize IndexedDB record value: {e}"
+                                )))
+                            })
+                            .and_then(|data| {
+                                structuredclone::read(cx, &global, data, value.handle_mut())
+                            });
+                        if let Err(e) = result {
+                            warn!("Error reading structuredclone data");
+                            Self::handle_async_request_error(
+                                &global,
+                                cx,
+                                request,
+                                e,
+                                self.request_id,
+                            );
+                            return;
+                        }
+                        let dom_record = IDBRecord::new(
+                            cx,
+                            &global,
+                            record.key,
+                            record.primary_key,
+                            value.handle(),
+                        );
+                        values
+                            .handle_mut_at(i)
+                            .set(ObjectValue(*dom_record.reflector().get_jsobject()));
                     }
                     values.to_jsval(cx, answer.handle_mut());
                 },
@@ -305,13 +358,13 @@ impl RequestListener {
 
             Self::send_request_handled(cx, &transaction, self.request_id);
         } else {
-            // FIXME:(arihant2math) dispatch correct error
+            // FIXME:(arihant2math) dispatch correct error for the remaining error types
             // Substep 2
             Self::handle_async_request_error(
                 &global,
                 cx,
                 request,
-                Error::Data(None),
+                backend_error.unwrap_or(Error::Data(None)),
                 self.request_id,
             );
         }

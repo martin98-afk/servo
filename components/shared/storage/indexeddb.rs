@@ -34,6 +34,8 @@ pub enum BackendError {
     QuotaExceeded,
     /// The transaction was aborted
     Abort,
+    /// A unique constraint was violated
+    Constraint,
 
     DbErr(DbError),
 }
@@ -51,6 +53,7 @@ impl Display for BackendError {
             BackendError::StoreNotFound => write!(f, "StoreNotFound"),
             BackendError::QuotaExceeded => write!(f, "QuotaExceeded"),
             BackendError::Abort => write!(f, "Abort"),
+            BackendError::Constraint => write!(f, "Constraint"),
             BackendError::DbErr(err) => write!(f, "{err}"),
         }
     }
@@ -83,6 +86,12 @@ pub enum IndexedDBKeyType {
     Date(f64),
     Array(Vec<IndexedDBKeyType>),
     // FIXME:(arihant2math) implment ArrayBuffer
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
+pub enum IndexedDBDirection {
+    Next,
+    Prev,
 }
 
 /// <https://www.w3.org/TR/IndexedDB-3/#compare-two-keys>
@@ -260,11 +269,21 @@ pub struct IndexedDBRecord {
 }
 
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub struct IndexedDBRecordList(pub Vec<IndexedDBRecord>);
+
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct IndexedDBIndex {
     pub name: String,
     pub key_path: KeyPath,
     pub multi_entry: bool,
     pub unique: bool,
+}
+
+/// The keys extracted for a single index when storing a record into an object store.
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub struct IndexKeys {
+    pub index_name: String,
+    pub keys: Vec<IndexedDBKeyType>,
 }
 
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
@@ -288,30 +307,45 @@ pub enum AsyncReadOnlyOperation {
     GetKey {
         callback: GenericCallback<BackendResult<Option<IndexedDBKeyType>>>,
         key_range: IndexedDBKeyRange,
+        index_name: Option<String>,
     },
     GetItem {
         callback: GenericCallback<BackendResult<Option<Vec<u8>>>>,
         key_range: IndexedDBKeyRange,
+        index_name: Option<String>,
     },
 
     GetAllKeys {
         callback: GenericCallback<BackendResult<Vec<IndexedDBKeyType>>>,
         key_range: IndexedDBKeyRange,
         count: Option<u32>,
+        direction: IndexedDBDirection,
+        index_name: Option<String>,
     },
     GetAllItems {
         callback: GenericCallback<BackendResult<Vec<Vec<u8>>>>,
         key_range: IndexedDBKeyRange,
         count: Option<u32>,
+        direction: IndexedDBDirection,
+        index_name: Option<String>,
+    },
+    GetAllRecords {
+        callback: GenericCallback<BackendResult<IndexedDBRecordList>>,
+        key_range: IndexedDBKeyRange,
+        count: Option<u32>,
+        direction: IndexedDBDirection,
+        index_name: Option<String>,
     },
 
     Count {
         callback: GenericCallback<BackendResult<u64>>,
         key_range: IndexedDBKeyRange,
+        index_name: Option<String>,
     },
     Iterate {
         callback: GenericCallback<BackendResult<Vec<IndexedDBRecord>>>,
         key_range: IndexedDBKeyRange,
+        index_name: Option<String>,
     },
 }
 
@@ -322,6 +356,7 @@ impl AsyncReadOnlyOperation {
             Self::GetItem { callback, .. } => callback.send(Err(error)),
             Self::GetAllKeys { callback, .. } => callback.send(Err(error)),
             Self::GetAllItems { callback, .. } => callback.send(Err(error)),
+            Self::GetAllRecords { callback, .. } => callback.send(Err(error)),
             Self::Count { callback, .. } => callback.send(Err(error)),
             Self::Iterate { callback, .. } => callback.send(Err(error)),
         };
@@ -338,6 +373,8 @@ pub enum AsyncReadWriteOperation {
         should_overwrite: bool,
         /// New object store key generator current number to persist if the put succeeds.
         key_generator_current_number: Option<i64>,
+        /// The keys to store in the object store's indexes for this record.
+        index_keys: Vec<IndexKeys>,
     },
 
     /// Removes the key/value pair for the given key in the associated idb data
