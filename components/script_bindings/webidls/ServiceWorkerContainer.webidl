@@ -6,19 +6,19 @@
 [Pref="dom_serviceworker_enabled", Exposed=(Window,Worker)]
 interface ServiceWorkerContainer : EventTarget {
   readonly attribute ServiceWorker? controller;
-  //readonly attribute Promise<ServiceWorkerRegistration> ready;
+  readonly attribute Promise<ServiceWorkerRegistration> ready;
 
   [NewObject] Promise<ServiceWorkerRegistration> register(USVString scriptURL,
                                                           optional RegistrationOptions options = {});
 
   [NewObject] Promise<(ServiceWorkerRegistration or undefined)> getRegistration(optional USVString clientURL = "");
-  //[NewObject] Promise<FrozenArray<ServiceWorkerRegistration>> getRegistrations();
+  // Note: FrozenArray is not supported by Servo's WebIDL parser, use sequence instead.
+  [NewObject] Promise<sequence<ServiceWorkerRegistration>> getRegistrations();
 
-  //void startMessages();
+  undefined startMessages();
 
   // events
-  //attribute EventHandler oncontrollerchange;
-  //attribute EventHandler onerror;
+  attribute EventHandler oncontrollerchange;
   attribute EventHandler onmessage;
   attribute EventHandler onmessageerror;
 };

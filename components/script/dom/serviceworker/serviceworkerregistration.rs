@@ -209,6 +209,60 @@ impl ServiceWorkerRegistrationMethods<crate::DomTypeHolder> for ServiceWorkerReg
         self.installing.get()
     }
 
+    /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkerregistration-update>
+    fn Update(&self, cx: &mut JSContext) -> RootedPromise {
+        // Step 1: Let registration be the service worker registration.
+        // Note: `self` is the registration.
+
+        // Step 2: Let promise be a new promise.
+        let promise = Promise::new(cx, &self.global());
+
+        // Step 3: If registration's newest worker is null, then reject promise
+        // with an "InvalidStateError" DOMException and abort these steps.
+        let Some(worker) = self.get_newest_worker() else {
+            promise.reject_error(
+                cx,
+                Error::InvalidState(Some("Registration has no newest worker".into())),
+            );
+            return promise;
+        };
+
+        let global = self.global();
+        let Some(window) = global.downcast::<Window>() else {
+            // TODO: worker global 场景未支持（WorkerNavigator.serviceWorker 尚不可用）。
+            // Spec Step 4 只在 global 是 ServiceWorkerGlobalScope 且其关联 service worker
+            // 的 state 为 "installing" 时 reject InvalidStateError；其余 worker global
+            // 情况应继续调度 update job，待 worker navigator 支持后实现。
+            promise.reject_error(
+                cx,
+                Error::InvalidState(Some("Worker global is not supported".into())),
+            );
+            return promise;
+        };
+        let service_worker_container = window.Navigator(cx).ServiceWorker(cx);
+
+        let Some(storage_key) = global.obtain_storage_key() else {
+            promise.reject_error(
+                cx,
+                Error::Type(c"Failed to obtain a storage key".to_owned()),
+            );
+            return promise;
+        };
+
+        // Step 4: Invoke Schedule Job with job.
+        // Note: done in the container.
+        service_worker_container.create_and_schedule_update_job(
+            cx,
+            storage_key,
+            self.scope.clone(),
+            worker.get_script_url(),
+            &promise,
+        );
+
+        // Step 5: Return promise.
+        promise
+    }
+
     /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkerregistration-unregister>
     fn Unregister(&self, cx: &mut JSContext) -> RootedPromise {
         // Step 1: Let registration be the service worker registration.
@@ -293,4 +347,7 @@ impl ServiceWorkerRegistrationMethods<crate::DomTypeHolder> for ServiceWorkerReg
         self.cookie_manager
             .or_init(|| CookieStoreManager::new(cx, &self.global(), self))
     }
+
+    // <https://w3c.github.io/ServiceWorker/#dom-serviceworkerregistration-onupdatefound>
+    event_handler!(updatefound, GetOnupdatefound, SetOnupdatefound);
 }

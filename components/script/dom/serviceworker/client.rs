@@ -147,6 +147,9 @@ impl ClientMethods<crate::DomTypeHolder> for Client {
 
     /// <https://w3c.github.io/ServiceWorker/#client-id>
     fn Id(&self) -> DOMString {
+        // TODO: This returns the worker id rather than the client id reported by
+        // `FetchEvent.clientId`. The `Clients` interface is not implemented yet, so the
+        // two are not drawn from the same source; unify once `Clients` exists.
         format!("{}", self.worker_id).into()
     }
 }

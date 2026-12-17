@@ -49,6 +49,9 @@ pub(crate) struct ServiceWorkerContainer {
     /// Handler of algorithm results.
     #[no_trace]
     callback: DomRefCell<Option<GenericCallback<ServiceWorkerAlgorithmResult>>>,
+
+    /// <https://w3c.github.io/ServiceWorker/#service-worker-container-ready>
+    ready: DomRefCell<Option<TracedPromise>>,
 }
 
 impl ServiceWorkerContainer {
@@ -58,6 +61,7 @@ impl ServiceWorkerContainer {
             controller: Default::default(),
             pending_algorithm_results: Default::default(),
             callback: Default::default(),
+            ready: Default::default(),
         }
     }
 
@@ -321,6 +325,57 @@ impl ServiceWorkerContainer {
             );
         }
     }
+
+    /// Continuation for
+    /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkerregistration-update>
+    pub(crate) fn create_and_schedule_update_job(
+        &self,
+        cx: &mut JSContext,
+        storage_key: ImmutableOrigin,
+        scope: ServoUrl,
+        script_url: ServoUrl,
+        promise: &RootedPromise,
+    ) {
+        let global = self.global();
+        let result_handler = self.get_or_setup_callback(promise);
+
+        let job = Job::create_job(
+            JobType::Update,
+            scope,
+            script_url.clone(),
+            result_handler,
+            global.creation_url(),
+            Some(ServiceWorkerRegistration::create_scope_things(
+                &global, script_url,
+            )),
+            storage_key,
+        );
+
+        // Schedule the update job. Note: there is no dedicated Update variant
+        // in ServiceWorkerAlgorithm, so the job is routed through StartRegister
+        // with JobType::Update. Consequence: handle_register_job Step 5.2 will
+        // resolve early when the newest worker has the same script URL, so the
+        // update algorithm does not actually run.
+        if global
+            .script_to_constellation_chan()
+            .send(ScriptToConstellationMessage::ServiceWorkerAlgorithm(
+                ServiceWorkerAlgorithm::StartRegister(job),
+            ))
+            .is_err()
+        {
+            // Note: pop the promise we just pushed, since we will not get a result back to handle it.
+            self.pending_algorithm_results.borrow_mut().pop_back();
+
+            debug_assert!(
+                false,
+                "Failed to send Update algorithm message to the constellation."
+            );
+            promise.reject_error(
+                cx,
+                Error::Type(c"Failed to update a ServiceWorker".to_owned()),
+            );
+        }
+    }
 }
 
 impl ServiceWorkerContainerMethods<crate::DomTypeHolder> for ServiceWorkerContainer {
@@ -532,6 +587,41 @@ impl ServiceWorkerContainerMethods<crate::DomTypeHolder> for ServiceWorkerContai
         // Step 9: Return promise.
         promise
     }
+
+    /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkercontainer-ready>
+    fn Ready(&self, cx: &mut JSContext) -> RootedPromise {
+        // TODO: 当前缓存的 promise 永不 resolve；spec §3.4.5 需在注册变为 active 时 resolve。
+        if let Some(ready) = self.ready.borrow().as_ref() {
+            return ready.root(cx);
+        }
+        let global = self.global();
+        let promise = Promise::new(cx, &global);
+        *self.ready.borrow_mut() = Some(promise.to_traced());
+        promise
+    }
+
+    /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkercontainer-getregistrations>
+    fn GetRegistrations(&self, cx: &mut JSContext) -> RootedPromise {
+        // TODO: 当前恒 resolve 空数组；spec §3.4.5 需按 storage key/scope 匹配并返回已注册的 registration 列表。
+        let global = self.global();
+        Promise::new_resolved(
+            cx,
+            &global,
+            Vec::<DomRoot<ServiceWorkerRegistration>>::new(),
+        )
+    }
+
+    /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkercontainer-startmessages>
+    fn StartMessages(&self) {
+        // TODO: 空实现；spec §3.4.6 需启用 client message queue。
+    }
+
+    // <https://w3c.github.io/ServiceWorker/#dom-serviceworkercontainer-oncontrollerchange>
+    event_handler!(
+        controllerchange,
+        GetOncontrollerchange,
+        SetOncontrollerchange
+    );
 
     // <https://w3c.github.io/ServiceWorker/#dom-serviceworkercontainer-onmessage>
     event_handler!(message, GetOnmessage, SetOnmessage);

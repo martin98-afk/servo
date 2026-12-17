@@ -14,16 +14,19 @@ use crossbeam_channel::{Receiver, Sender, after};
 use devtools_traits::DevtoolScriptControlMsg;
 use dom_struct::dom_struct;
 use fonts::FontContext;
+use http::Method;
+use http::header::{HeaderMap, HeaderName, HeaderValue};
 use js::context::{JSContext, RawJSContext};
 use js::jsapi::JS_AddInterruptCallback;
 use js::jsval::UndefinedValue;
 use js::realm::CurrentRealm;
-use net_traits::CustomResponseMediator;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::image_cache::ImageCache;
 use net_traits::request::{
-    CredentialsMode, Destination, InsecureRequestsPolicy, ParserMetadata, Referrer, RequestBuilder,
+    CredentialsMode, Destination, InsecureRequestsPolicy, ParserMetadata, Referrer,
+    Request as NetTraitsRequest, RequestBuilder, ServiceWorkersMode,
 };
+use net_traits::{CustomResponseMediator, CustomResponseResult};
 use rand::random;
 use script_bindings::interfaces::HasOrigin;
 use servo_base::generic_channel::{GenericReceiver, GenericSend, GenericSender, RoutedReceiver};
@@ -34,6 +37,7 @@ use servo_constellation_traits::{
 };
 use servo_url::{MutableOrigin, ServoUrl};
 use style::thread_state::{self, ThreadState};
+use stylo_atoms::Atom;
 
 use crate::dom::CookieStore;
 use crate::dom::abstractworker::WorkerScriptMsg;
@@ -44,6 +48,7 @@ use crate::dom::bindings::codegen::Bindings::ServiceWorkerGlobalScopeBinding::Se
 use crate::dom::bindings::codegen::Bindings::WorkerBinding::WorkerType;
 use crate::dom::bindings::codegen::UnionTypes::ClientOrServiceWorkerOrMessagePort;
 use crate::dom::bindings::inheritance::Castable;
+use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::structuredclone;
@@ -55,10 +60,11 @@ use crate::dom::csp::Violation;
 use crate::dom::debugger::debuggerglobalscope::DebuggerGlobalScope;
 use crate::dom::dedicatedworkerglobalscope::AutoWorkerReset;
 use crate::dom::event::Event;
-use crate::dom::eventtarget::EventTarget;
 use crate::dom::extendableevent::ExtendableEvent;
 use crate::dom::extendablemessageevent::ExtendableMessageEvent;
+use crate::dom::fetchevent::FetchEvent;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::request::Request;
 use crate::dom::serviceworker::serviceworkerregistration::ServiceWorkerRegistration;
 #[cfg(feature = "webgpu")]
 use crate::dom::webgpu::identityhub::IdentityHub;
@@ -81,6 +87,8 @@ pub(crate) enum ServiceWorkerScriptMsg {
     CommonWorker(WorkerScriptMsg),
     /// Message to request a custom response by the service worker
     Response(CustomResponseMediator),
+    /// Message asking the service worker to dispatch its activate event.
+    Activate,
     /// Wake-up call from the task queue.
     WakeUp,
     /// Message to set online state on service worker
@@ -521,7 +529,7 @@ impl ServiceWorkerGlobalScope {
                         RethrowErrors::No,
                         None, // return_value
                     );
-                    service_worker_global_scope.dispatch_activate(&mut realm);
+                    service_worker_global_scope.dispatch_install(&mut realm);
                 }
 
                 let reporter_name = format!("service-worker-reporter-{}", random::<u64>());
@@ -611,11 +619,45 @@ impl ServiceWorkerGlobalScope {
                 self.upcast::<WorkerGlobalScope>().process_event(msg, cx);
             },
             Response(mediator) => {
-                // TODO XXXcreativcoder This will eventually use a FetchEvent interface to fire event
-                // when we have the Request and Response dom api's implemented
-                // https://w3c.github.io/ServiceWorker/#fetchevent-interface
-                self.upcast::<EventTarget>().fire_event(cx, atom!("fetch"));
-                let _ = mediator.response_chan.send(None);
+                let scope = self.upcast::<WorkerGlobalScope>();
+                let mut realm = enter_auto_realm(cx, scope);
+                let cx = &mut realm.current_realm();
+
+                // Stage 2 does not transmit request bodies to the service
+                // worker yet.
+                let Some(net_request) = net_request_from_mediator(&mediator) else {
+                    let _ = mediator.response_chan.send(CustomResponseResult::Fallback);
+                    return;
+                };
+                let request = Request::from_fetch_event_net_request(
+                    cx,
+                    scope.upcast::<GlobalScope>(),
+                    net_request,
+                );
+                let event = FetchEvent::new(
+                    cx,
+                    self,
+                    &request,
+                    DOMString::from(mediator.client_id.clone()),
+                    DOMString::from(mediator.resulting_client_id.clone()),
+                    mediator.is_reload,
+                    mediator.response_chan.clone(),
+                );
+
+                // `fire` marks the event as trusted; it returns false when the
+                // event was canceled with `preventDefault()`.
+                let canceled = !event.upcast::<Event>().fire(cx, self.upcast());
+
+                // Run microtasks queued while dispatching (a `respondWith()`
+                // call in a microtask is allowed) before deciding the result.
+                scope.perform_a_microtask_checkpoint(cx);
+                event.finish_dispatch(cx, canceled);
+            },
+            Activate => {
+                let scope = self.upcast::<WorkerGlobalScope>();
+                let mut realm = enter_auto_realm(cx, scope);
+                let cx = &mut realm.current_realm();
+                self.dispatch_activate(cx);
             },
             WakeUp => {},
             SetNetworkOnlineState(online) => {
@@ -629,10 +671,57 @@ impl ServiceWorkerGlobalScope {
         ScriptEventLoopSender::ServiceWorker(self.own_sender.clone())
     }
 
+    fn dispatch_install(&self, cx: &mut CurrentRealm) {
+        let event = ExtendableEvent::new(cx, self, Atom::from("install"), false, false);
+        event.upcast::<Event>().fire(cx, self.upcast());
+
+        // Wait for all extended lifetime promises to settle before sending
+        // FinishInstall; the message must be sent from a queued task.
+        // Known risk (stage 1b): if the worker times out or exits before these
+        // promises settle, FinishInstall is never sent and installation stalls.
+        let this = Trusted::new(self);
+        event.on_extended_promises_settled(Box::new(move || {
+            this.root().queue_finish_install();
+        }));
+    }
+
     fn dispatch_activate(&self, cx: &mut CurrentRealm) {
         let event = ExtendableEvent::new(cx, self, atom!("activate"), false, false);
-        let event = (*event).upcast::<Event>();
-        event.dispatch(cx, self.upcast(), false);
+        event.upcast::<Event>().fire(cx, self.upcast());
+
+        // Known risk (stage 1b): if the worker times out or exits before these
+        // promises settle, FinishActivate is never sent and the worker state
+        // remains "activating".
+        let this = Trusted::new(self);
+        event.on_extended_promises_settled(Box::new(move || {
+            this.root().queue_finish_activate();
+        }));
+    }
+
+    fn queue_finish_install(&self) {
+        let this = Trusted::new(self);
+        self.upcast::<GlobalScope>()
+            .task_manager()
+            .dom_manipulation_task_source()
+            .queue(task!(finish_install: move |_cx| {
+                let this = this.root();
+                let _ = this
+                    .swmanager_sender
+                    .send(ServiceWorkerMsg::InstallEventFinished(this.worker_id));
+            }));
+    }
+
+    fn queue_finish_activate(&self) {
+        let this = Trusted::new(self);
+        self.upcast::<GlobalScope>()
+            .task_manager()
+            .dom_manipulation_task_source()
+            .queue(task!(finish_activate: move |_cx| {
+                let this = this.root();
+                let _ = this
+                    .swmanager_sender
+                    .send(ServiceWorkerMsg::FinishActivate(this.worker_id));
+            }));
     }
 
     pub(crate) fn scope_url(&self) -> ServoUrl {
@@ -666,6 +755,15 @@ impl ServiceWorkerGlobalScopeMethods<crate::DomTypeHolder> for ServiceWorkerGlob
     // https://w3c.github.io/ServiceWorker/#dom-serviceworkerglobalscope-onmessageerror
     event_handler!(messageerror, GetOnmessageerror, SetOnmessageerror);
 
+    // https://w3c.github.io/ServiceWorker/#dom-serviceworkerglobalscope-oninstall
+    event_handler!(install, GetOninstall, SetOninstall);
+
+    // https://w3c.github.io/ServiceWorker/#dom-serviceworkerglobalscope-onactivate
+    event_handler!(activate, GetOnactivate, SetOnactivate);
+
+    // https://w3c.github.io/ServiceWorker/#dom-serviceworkerglobalscope-onfetch
+    event_handler!(fetch, GetOnfetch, SetOnfetch);
+
     /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkerglobalscope-registration>
     fn Registration(&self, cx: &mut JSContext) -> DomRoot<ServiceWorkerRegistration> {
         // > The registration getter steps are to return the result of
@@ -698,4 +796,31 @@ impl HasOrigin for ServiceWorkerGlobalScope {
     fn origin(&self) -> MutableOrigin {
         self.upcast::<WorkerGlobalScope>().origin()
     }
+}
+
+/// Build the network request backing a `FetchEvent` from the data sent over
+/// by the network layer.
+fn net_request_from_mediator(mediator: &CustomResponseMediator) -> Option<NetTraitsRequest> {
+    let url = match UrlWithBlobClaim::for_url(mediator.load_url.clone()) {
+        Ok(url) => url,
+        Err(_) => return None,
+    };
+    // Invalid methods fall back to GET rather than panicking.
+    let method = Method::from_bytes(mediator.method.as_bytes()).unwrap_or(Method::GET);
+    let mut headers = HeaderMap::new();
+    for (name, value) in &mediator.headers {
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            headers.append(name, value);
+        }
+    }
+    // The worker must not intercept its own fetch event.
+    let mut builder = RequestBuilder::new(None, url, Referrer::NoReferrer)
+        .method(method)
+        .headers(headers)
+        .service_workers_mode(ServiceWorkersMode::None);
+    builder.reload_navigation = mediator.is_reload;
+    Some(builder.build())
 }

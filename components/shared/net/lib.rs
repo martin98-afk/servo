@@ -117,10 +117,32 @@ impl CustomResponse {
     }
 }
 
+/// The result of a FetchEvent handler after the service worker's
+/// respondWith promise has settled (or after dispatch finished without a
+/// response).
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub enum CustomResponseResult {
+    /// The service worker provided a valid Response.
+    Response(CustomResponse),
+    /// The service worker's response failed (network error), or the fetch
+    /// event was canceled without calling respondWith.
+    NetworkError,
+    /// No response was provided: fall back to the network.
+    Fallback,
+}
+
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct CustomResponseMediator {
-    pub response_chan: GenericCallback<Option<CustomResponse>>,
+    pub response_chan: GenericCallback<CustomResponseResult>,
     pub load_url: ServoUrl,
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+    /// Request body; stage 2 does not transmit request bodies yet.
+    pub body: Vec<u8>,
+    pub client_id: String,
+    /// TODO: requires reserved client id plumbing from the network layer.
+    pub resulting_client_id: String,
+    pub is_reload: bool,
 }
 
 /// [Policies](https://w3c.github.io/webappsec-referrer-policy/#referrer-policy-states)

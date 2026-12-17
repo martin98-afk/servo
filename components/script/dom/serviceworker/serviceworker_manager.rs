@@ -15,7 +15,7 @@ use std::thread::{self, JoinHandle};
 use crossbeam_channel::{Sender, select, unbounded};
 use fonts::{FontContext, SystemFontServiceProxy};
 use net_traits::image_cache::{ImageCache, ImageCacheFactory};
-use net_traits::{CoreResourceMsg, CustomResponseMediator};
+use net_traits::{CoreResourceMsg, CustomResponseMediator, CustomResponseResult};
 use paint_api::CrossProcessPaintApi;
 use servo_base::generic_channel::{self, GenericCallback, GenericSender, RoutedReceiver};
 use servo_base::id::{PipelineNamespace, ServiceWorkerId, ServiceWorkerRegistrationId};
@@ -268,8 +268,16 @@ impl ServiceWorkerRegistration {
             update_worker_state(
                 active_worker,
                 ServiceWorkerState::Activating,
-                constellation_sender.clone(),
+                constellation_sender,
             );
+        }
+
+        // Ask the active worker to dispatch its activate event. Step 11 is
+        // deferred until the worker sends ServiceWorkerMsg::FinishActivate.
+        // Known risk (stage 1): if the worker times out or exits before sending
+        // FinishActivate, its state remains "activating".
+        if let Some(active_worker) = self.active_worker.as_ref() {
+            active_worker.send_message(ServiceWorkerScriptMsg::Activate);
         }
 
         // Step 6: Let matchedClients be a list of service worker clients
@@ -294,13 +302,7 @@ impl ServiceWorkerRegistration {
         // TODO.
 
         // Step 11: Run the Update Worker State algorithm passing registration’s active worker and "activated" as the arguments.
-        if let Some(active_worker) = self.active_worker.as_mut() {
-            update_worker_state(
-                active_worker,
-                ServiceWorkerState::Activated,
-                constellation_sender,
-            );
-        }
+        // Note: deferred to the handler of ServiceWorkerMsg::FinishActivate.
     }
 }
 
@@ -322,6 +324,9 @@ pub struct ServiceWorkerManager {
     image_cache_factory: Arc<dyn ImageCacheFactory>,
     /// A shared [`CrossProcessPaintApi`] to use for all service workers spawned by this [`ServiceWorkerManager`].
     paint_api: CrossProcessPaintApi,
+    /// Worker ids whose FinishInstall message arrived before install() registered
+    /// the worker as installing.
+    pending_finish_install: Vec<ServiceWorkerId>,
 }
 
 impl ServiceWorkerManager {
@@ -346,6 +351,7 @@ impl ServiceWorkerManager {
             font_context,
             paint_api,
             image_cache_factory,
+            pending_finish_install: Vec::new(),
         }
     }
 
@@ -383,7 +389,7 @@ impl ServiceWorkerManager {
             worker.send_message(ServiceWorkerScriptMsg::Response(mediator));
             return true;
         }
-        let _ = mediator.response_chan.send(None);
+        let _ = mediator.response_chan.send(CustomResponseResult::Fallback);
         true
     }
 
@@ -410,23 +416,62 @@ impl ServiceWorkerManager {
                     }
                 }
             },
-            ServiceWorkerMsg::FinishInstall(worker_id) => {
-                // Find the relevant worker in the registration map.
-                let mut url = None;
-                for (scope_url, registration) in self.registrations.iter() {
-                    if let Some(worker) = &registration.installing_worker &&
-                        worker.id == worker_id
-                    {
-                        url = Some(scope_url.clone());
-                        break;
+            ServiceWorkerMsg::InstallEventFinished(worker_id) => {
+                // Remove any stale pending entry for this worker.
+                self.pending_finish_install.retain(|id| *id != worker_id);
+
+                // Ignore the signal if the worker has already finished installing.
+                let already_finished = self.registrations.values().any(|registration| {
+                    registration
+                        .waiting_worker
+                        .as_ref()
+                        .is_some_and(|worker| worker.id == worker_id) ||
+                        registration
+                            .active_worker
+                            .as_ref()
+                            .is_some_and(|worker| worker.id == worker_id)
+                });
+                if !already_finished {
+                    // Find the relevant worker in the registration map.
+                    let mut installing = None;
+                    for (scope_url, registration) in self.registrations.iter() {
+                        if let Some(worker) = &registration.installing_worker &&
+                            worker.id == worker_id &&
+                            worker.state == ServiceWorkerState::Installing
+                        {
+                            installing = Some((scope_url.clone(), worker.clone()));
+                            break;
+                        }
+                    }
+                    if let Some((url, mut worker)) = installing {
+                        self.finish_install(url, &mut worker);
+                    } else {
+                        // InstallEventFinished may arrive before install() registers
+                        // the installing worker; remember it for install().
+                        self.pending_finish_install.push(worker_id);
                     }
                 }
-                if let Some(url) = url {
-                    // <https://w3c.github.io/ServiceWorker/#install>
-                    // Now that the waiting condition of step 21 has been met,
-                    // we can continue.
-                    // Step 22: Invoke Try Activate with registration.
-                    self.try_activate_registration(url);
+            },
+            ServiceWorkerMsg::FinishInstall(_worker_id) => {
+                // Existing constellation acknowledgement that all tasks queued by
+                // UpdateWorkerState have executed. Installation completion is now
+                // signalled separately via InstallEventFinished.
+            },
+            ServiceWorkerMsg::FinishActivate(worker_id) => {
+                let constellation_sender = self.constellation_sender.clone();
+                for registration in self.registrations.values_mut() {
+                    if let Some(worker) = registration.active_worker.as_mut() &&
+                        worker.id == worker_id
+                    {
+                        // Step 11: Run the Update Worker State algorithm passing
+                        // registration’s active worker and "activated" as the arguments.
+                        update_worker_state(
+                            worker,
+                            ServiceWorkerState::Activated,
+                            constellation_sender,
+                        );
+                        break;
+                    }
                 }
             },
             ServiceWorkerMsg::ForwardWorkerMessage {
@@ -813,31 +858,48 @@ impl ServiceWorkerManager {
             warn!("Failed to send resolve job promise result to script.");
         }
 
+        // Race guard: if FinishInstall arrived before the worker was registered
+        // as installing, complete the installation now.
+        if let Some(index) = self
+            .pending_finish_install
+            .iter()
+            .position(|id| *id == new_worker.id)
+        {
+            self.pending_finish_install.remove(index);
+            self.finish_install(job.scope_url.clone(), &mut new_worker);
+        }
+
+        // Step 21: Wait for all the tasks queued by Update Worker State invoked in this algorithm to have executed.
+        // Note: the installation completes in finish_install().
+    }
+
+    /// Continuation of <https://w3c.github.io/ServiceWorker/#install>.
+    fn finish_install(&mut self, scope_url: ServoUrl, worker: &mut ServiceWorker) {
         // Step 19: Run the Update Worker State algorithm
         // passing registration’s waiting worker and "installed" as the arguments.
-        // Note: running here so the worker passed to the registration below is in the right state.
         update_worker_state(
-            &mut new_worker,
+            worker,
             ServiceWorkerState::Installed,
             self.constellation_sender.clone(),
         );
 
-        let Some(registration) = self.registrations.get_mut(&job.scope_url) else {
-            error!("Registration should exist when installing a worker.");
+        let Some(registration) = self.registrations.get_mut(&scope_url) else {
+            error!("Registration should exist when finishing installation of a worker.");
             return;
         };
 
         // Step 17: Run the Update Registration State algorithm passing registration,
         // "waiting" and registration’s installing worker as the arguments.
-        registration.update_registration_state(RegistrationUpdateTarget::Waiting, Some(new_worker));
+        registration
+            .update_registration_state(RegistrationUpdateTarget::Waiting, Some(worker.clone()));
 
         // Step 18: Run the Update Registration State algorithm passing registration, "installing" and null as the arguments.
         // TODO: registration.update_registration_state(RegistrationUpdateTarget::Installing, None);
         // Note: commenting out for now, because it causes errors in tests,
         // probably because we are still lacking functionality elsewhere.
 
-        // Step 21: Wait for all the tasks queued by Update Worker State invoked in this algorithm to have executed.
-        // Note: the algorithm will continue in the handler for the ServiceWorkerMsg::FinishInstall message.
+        // Step 22: Invoke Try Activate with registration.
+        self.try_activate_registration(scope_url);
     }
 
     /// <https://w3c.github.io/ServiceWorker/#update>

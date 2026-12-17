@@ -95,7 +95,7 @@ impl Request {
         )
     }
 
-    fn from_net_request(
+    pub(crate) fn from_net_request(
         cx: &mut JSContext,
         global: &GlobalScope,
         proto: Option<HandleObject>,
@@ -104,6 +104,31 @@ impl Request {
     ) -> DomRoot<Request> {
         let request = Request::new(cx, global, proto, net_request.current_url(), state);
         *request.request.borrow_mut() = net_request;
+        request
+    }
+
+    /// Create the `Request` object of a FetchEvent from a network request.
+    ///
+    /// Unlike the Request constructor, this also initializes the abort signal
+    /// and the headers object, which `Request::from_net_request` leaves empty.
+    pub(crate) fn from_fetch_event_net_request(
+        cx: &mut JSContext,
+        global: &GlobalScope,
+        net_request: NetTraitsRequest,
+    ) -> DomRoot<Request> {
+        let request = Request::from_net_request(cx, global, None, net_request, None);
+        request
+            .signal
+            .set(Some(&AbortSignal::create_dependent_abort_signal(
+                cx,
+                vec![],
+                global,
+            )));
+        request.headers.or_init(|| {
+            let headers = Headers::for_request(cx, &request.global());
+            headers.set_headers(request.request.borrow().headers.clone());
+            headers
+        });
         request
     }
 

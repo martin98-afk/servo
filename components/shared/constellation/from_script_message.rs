@@ -330,6 +330,8 @@ pub enum ServiceWorkerMsg {
     /// <https://w3c.github.io/ServiceWorker/#algorithms>
     HandleAlgorithm(ServiceWorkerAlgorithm),
     FinishInstall(ServiceWorkerId),
+    InstallEventFinished(ServiceWorkerId),
+    FinishActivate(ServiceWorkerId),
     SetNetworkOnlineState(bool),
     /// Exit the service worker manager
     Exit,

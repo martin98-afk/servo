@@ -43,6 +43,7 @@ pub(crate) static EXPERIMENTAL_PREFS: &[&str] = &[
     "dom_offscreen_canvas_enabled",
     "dom_permissions_enabled",
     "dom_sanitizer_enabled",
+    "dom_serviceworker_enabled",
     "dom_storage_manager_api_enabled",
     "dom_webgl2_enabled",
     "dom_webgpu_enabled",

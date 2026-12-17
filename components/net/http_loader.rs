@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::iter::FromIterator;
 use std::pin::Pin;
 use std::sync::Arc as StdArc;
@@ -55,10 +55,11 @@ use net_traits::request::{
 };
 use net_traits::response::{CacheState, RedirectTaint, Response, ResponseBody, ResponseType};
 use net_traits::{
-    CookieSource, DOCUMENT_ACCEPT_HEADER_VALUE, DiscardFetch, NetworkError, RedirectEndValue,
-    RedirectStartValue, ReferrerPolicy, ResourceAttribute, ResourceFetchTiming,
-    ResourceFetchTimingContainer, ResourceTimeValue, ResourceTimingType, ServoCipherSuite,
-    ServoNamedGroup, ServoProtocolVersion, TlsSecurityInfo, TlsSecurityState,
+    CookieSource, CustomResponse, CustomResponseMediator, CustomResponseResult,
+    DOCUMENT_ACCEPT_HEADER_VALUE, DiscardFetch, NetworkError, RedirectEndValue, RedirectStartValue,
+    ReferrerPolicy, ResourceAttribute, ResourceFetchTiming, ResourceFetchTimingContainer,
+    ResourceTimeValue, ResourceTimingType, ServoCipherSuite, ServoNamedGroup, ServoProtocolVersion,
+    TlsSecurityInfo, TlsSecurityState,
 };
 use parking_lot::{Mutex, RwLock};
 use profile_traits::mem::{Report, ReportKind};
@@ -68,7 +69,7 @@ use profile_traits::trace_span;
 use rustc_hash::FxHashMap;
 use servo_arc::Arc as ServoArc;
 use servo_base::cross_process_instant::CrossProcessInstant;
-use servo_base::generic_channel::GenericSharedMemory;
+use servo_base::generic_channel::{GenericCallback, GenericSender, GenericSharedMemory};
 use servo_base::id::HistoryStateId;
 use servo_config::pref;
 use servo_url::{ImmutableOrigin, ServoUrl};
@@ -141,6 +142,9 @@ pub struct HttpState {
     pub client: ServoClient,
     pub override_manager: CertificateErrorOverrideManager,
     pub embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
+    /// Service worker fetch mediators keyed by origin, used to intercept
+    /// requests in `http_fetch`.
+    pub sw_managers: RwLock<HashMap<ImmutableOrigin, GenericSender<CustomResponseMediator>>>,
 }
 
 impl HttpState {
@@ -889,6 +893,24 @@ fn obtain_response_setup_router_callback(
     Ok(())
 }
 
+/// How long `http_fetch` waits for a service worker to answer a fetch event
+/// before falling back to the network.
+const SW_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Build a network Response from a Response constructed by a service worker.
+fn response_from_custom(custom: CustomResponse, url: ServoUrl) -> Response {
+    let mut response = Response::new(
+        url.clone(),
+        ResourceFetchTiming::new(ResourceTimingType::Resource),
+    );
+    response.response_type = ResponseType::Basic;
+    response.url_list = vec![url];
+    response.status = HttpStatus::new(custom.raw_status.0, custom.raw_status.1.into_bytes());
+    response.headers = custom.headers;
+    *response.body.lock() = ResponseBody::Done(custom.body);
+    response
+}
+
 /// [HTTP fetch](https://fetch.spec.whatwg.org/#concept-http-fetch)
 #[async_recursion]
 pub(crate) async fn http_fetch(
@@ -910,10 +932,61 @@ pub(crate) async fn http_fetch(
 
     // Step 3. If request’s service-workers mode is "all", then
     if request.service_workers_mode == ServiceWorkersMode::All {
-        // Note: Most of these steps can't be implemented and don't make sense to
-        // implement until we have and implementation of "handle fetch" that is called
-        // below.
+        // Stage 2 approximation of "handle fetch": the request is forwarded to
+        // the service worker manager for this origin and we wait for the
+        // FetchEvent handler's respondWith promise to settle.
         //
+        // Known issues: request bodies are not transmitted to the service
+        // worker (so POST bodies arrive empty); streaming responses are
+        // buffered in full.
+        let origin = request.url().origin();
+        let sender = context.state.sw_managers.read().get(&origin).cloned();
+        if let Some(sender) = sender {
+            let (tx, rx) = oneshot::channel::<CustomResponseResult>();
+            let mut tx = Some(tx);
+            let mediator = CustomResponseMediator {
+                response_chan: GenericCallback::new(move |result| {
+                    if let Some(tx) = tx.take() {
+                        let _ = tx.send(result.unwrap_or(CustomResponseResult::Fallback));
+                    }
+                })
+                .expect("Failed to create service worker response callback"),
+                load_url: request.url(),
+                method: request.method.as_str().to_owned(),
+                headers: request
+                    .headers
+                    .iter()
+                    .map(|(name, value)| {
+                        (
+                            name.as_str().to_owned(),
+                            String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                        )
+                    })
+                    .collect(),
+                body: vec![],
+                client_id: request
+                    .pipeline_id
+                    .map(|pipeline_id| pipeline_id.to_string())
+                    .unwrap_or_default(),
+                resulting_client_id: String::new(),
+                is_reload: request.reload_navigation,
+            };
+            if sender.send(mediator).is_ok() {
+                match tokio::time::timeout(SW_FETCH_TIMEOUT, rx).await {
+                    Ok(Ok(CustomResponseResult::Response(custom))) => {
+                        response = Some(response_from_custom(custom, request.url()));
+                    },
+                    Ok(Ok(CustomResponseResult::NetworkError)) => {
+                        response = Some(Response::network_error(NetworkError::ResourceLoadError(
+                            "service worker respondWith failed".into(),
+                        )));
+                    },
+                    // Fallback, a dropped callback, or a timeout: use the network.
+                    Ok(Ok(CustomResponseResult::Fallback)) | Ok(Err(_)) | Err(_) => {},
+                }
+            }
+        }
+
         // Step 3.1. Let requestForServiceWorker be a clone of request.
         // Step 3.2. If requestForServiceWorker’s body is non-null, then:
         // Step 3.2.1. Let transformStream be a new TransformStream.
