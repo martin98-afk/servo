@@ -77,10 +77,7 @@ impl<T: QueuedTaskConversion> TaskQueue<T> {
 
     /// Release previously held-back tasks for documents that are now fully-active.
     /// <https://html.spec.whatwg.org/multipage/#event-loop-processing-model:fully-active>
-    fn release_tasks_for_fully_active_documents(
-        &self,
-        fully_active: &FxHashSet<PipelineId>,
-    ) -> Vec<T> {
+    fn release_tasks_for_fully_active_documents(&self, fully_active: &[PipelineId]) -> Vec<T> {
         self.inactive
             .borrow_mut()
             .iter_mut()
@@ -116,7 +113,7 @@ impl<T: QueuedTaskConversion> TaskQueue<T> {
     }
 
     /// Drain the queue for the current iteration of the event-loop.
-    pub(crate) fn take_tasks(&self, first_message: T, fully_active: &FxHashSet<PipelineId>) {
+    pub(crate) fn take_tasks(&self, first_message: T, fully_active: &[PipelineId]) {
         // 1. Make any previously stored task from now fully-active document available.
         let mut incoming = self.release_tasks_for_fully_active_documents(fully_active);
 
@@ -157,10 +154,7 @@ impl<T: QueuedTaskConversion> TaskQueue<T> {
     }
 
     /// Take all tasks again and then run `recv()`.
-    pub(crate) fn take_tasks_and_recv(
-        &self,
-        fully_active: &FxHashSet<PipelineId>,
-    ) -> Result<T, ()> {
+    pub(crate) fn take_tasks_and_recv(&self, fully_active: &[PipelineId]) -> Result<T, ()> {
         self.take_tasks(T::wake_up_msg(), fully_active);
         self.recv()
     }

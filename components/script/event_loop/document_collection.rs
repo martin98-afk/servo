@@ -86,6 +86,13 @@ impl DocumentCollection {
     ///
     /// [update-the-rendering]: https://html.spec.whatwg.org/multipage/#update-the-rendering
     pub(crate) fn documents_in_order(&self) -> Vec<PipelineId> {
+        let mut iter = self.map.iter();
+        let Some((&first_id, _)) = iter.next() else {
+            return Vec::new();
+        };
+        if iter.next().is_none() {
+            return vec![first_id];
+        }
         DocumentTree::new(self).documents_in_order()
     }
 }

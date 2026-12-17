@@ -351,6 +351,10 @@ struct PendingLoad {
     /// Image metadata, if available.
     metadata: Option<ImageMetadata>,
 
+    /// The length of `bytes` when metadata parsing was last attempted. Used to avoid
+    /// re-parsing the metadata for every chunk of the response.
+    metadata_attempt_len: usize,
+
     /// Once loading is complete, the result of the operation.
     result: Option<Result<(), NetworkError>>,
 
@@ -389,6 +393,7 @@ impl PendingLoad {
         PendingLoad {
             bytes: ImageBytes::InProgress(vec![]),
             metadata: None,
+            metadata_attempt_len: 0,
             result: None,
             response_end: None,
             listeners: vec![],
@@ -399,6 +404,28 @@ impl PendingLoad {
             cors_status: CorsStatus::Unsafe,
             content_type: None,
         }
+    }
+
+    /// Try to parse the image metadata from the bytes loaded so far and notify all listeners
+    /// if it is now available. Does nothing if the metadata is already known.
+    fn try_parse_metadata(&mut self) {
+        if self.metadata.is_some() {
+            return;
+        }
+
+        let mut reader = std::io::Cursor::new(self.bytes.as_slice());
+        let Ok(info) = imsz_from_reader(&mut reader) else {
+            return;
+        };
+
+        let img_metadata = ImageMetadata {
+            width: info.width as u32,
+            height: info.height as u32,
+        };
+        for listener in &self.listeners {
+            listener.respond(ImageResponse::MetadataLoaded(img_metadata));
+        }
+        self.metadata = Some(img_metadata);
     }
 
     fn add_listener(&mut self, listener: ImageLoadListener) {
@@ -1265,18 +1292,16 @@ impl ImageCache for ImageCacheImpl {
                 if let Some(pending_load) = store.pending_loads.get_by_key_mut(&id) {
                     pending_load.bytes.extend_from_slice(&data);
 
-                    // jmr0 TODO: possibly move to another task?
+                    // Parsing the metadata is expensive and most formats need a large prefix
+                    // before they are recognizable, so only retry once the buffered bytes have
+                    // grown enough since the last attempt.
+                    let current_len = pending_load.bytes.as_slice().len();
                     if pending_load.metadata.is_none() {
-                        let mut reader = std::io::Cursor::new(pending_load.bytes.as_slice());
-                        if let Ok(info) = imsz_from_reader(&mut reader) {
-                            let img_metadata = ImageMetadata {
-                                width: info.width as u32,
-                                height: info.height as u32,
-                            };
-                            for listener in &pending_load.listeners {
-                                listener.respond(ImageResponse::MetadataLoaded(img_metadata));
-                            }
-                            pending_load.metadata = Some(img_metadata);
+                        let threshold =
+                            pending_load.metadata_attempt_len.saturating_mul(2).max(1024);
+                        if current_len >= threshold {
+                            pending_load.metadata_attempt_len = current_len;
+                            pending_load.try_parse_metadata();
                         }
                     }
                 } else {
@@ -1294,6 +1319,10 @@ impl ImageCache for ImageCacheImpl {
                                 pending_load.response_end = Some(
                                     timing.response_end.unwrap_or_else(CrossProcessInstant::now),
                                 );
+                                // Small responses may never reach the threshold that throttles
+                                // metadata parsing while loading, so try once more now that all
+                                // of the bytes are available.
+                                pending_load.try_parse_metadata();
                                 debug!("Async decoding {} ({:?})", pending_load.url, key);
                                 (
                                     pending_load.bytes.mark_complete(),

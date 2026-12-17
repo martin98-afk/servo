@@ -767,21 +767,12 @@ impl ScriptThread {
         with_script_thread(|script_thread| script_thread.is_user_interacting.get())
     }
 
-    pub(crate) fn get_fully_active_document_ids(&self) -> FxHashSet<PipelineId> {
+    pub(crate) fn get_fully_active_document_ids(&self) -> SmallVec<[PipelineId; 4]> {
         self.documents
             .borrow()
             .iter()
-            .filter_map(|(id, document)| {
-                if document.is_fully_active() {
-                    Some(id)
-                } else {
-                    None
-                }
-            })
-            .fold(FxHashSet::default(), |mut set, id| {
-                let _ = set.insert(id);
-                set
-            })
+            .filter_map(|(id, document)| document.is_fully_active().then_some(id))
+            .collect()
     }
 
     pub(crate) fn window_proxies() -> Rc<ScriptWindowProxies> {
@@ -1320,17 +1311,22 @@ impl ScriptThread {
         no_gc: &NoGC,
         built_any_display_lists: bool,
     ) {
-        let needs_rendering_update = self
-            .documents
-            .borrow()
-            .iter()
-            .any(|(_, document)| document.needs_rendering_update(no_gc));
-        let running_animations = self.documents.borrow().iter().any(|(_, document)| {
-            document.is_fully_active() &&
-                !document.window().throttled() &&
-                (document.animation_manager().running_animation_count() != 0 ||
-                    document.has_active_request_animation_frame_callbacks())
-        });
+        let mut needs_rendering_update = false;
+        let mut running_animations = false;
+        for (_, document) in self.documents.borrow().iter() {
+            if !needs_rendering_update {
+                needs_rendering_update = document.needs_rendering_update(no_gc);
+            }
+            if !running_animations {
+                running_animations = document.is_fully_active() &&
+                    !document.window().throttled() &&
+                    (document.animation_manager().running_animation_count() != 0 ||
+                        document.has_active_request_animation_frame_callbacks());
+            }
+            if needs_rendering_update && running_animations {
+                break;
+            }
+        }
 
         // If we are not running animations and no rendering update is
         // necessary, just exit early and schedule the next rendering update

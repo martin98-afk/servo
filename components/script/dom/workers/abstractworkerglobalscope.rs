@@ -7,7 +7,6 @@
 use crossbeam_channel::{Receiver, Select};
 #[cfg(feature = "devtools")]
 use devtools_traits::DevtoolScriptControlMsg;
-use rustc_hash::FxHashSet;
 use script_bindings::reflector::DomObject;
 use servo_base::generic_channel::RoutedReceiver;
 use servo_constellation_traits::WorkerAnimationFrameTick;
@@ -91,7 +90,7 @@ pub(crate) fn run_worker_event_loop<T, WorkerMsg, Event>(
             .map(T::from_control_msg),
         index if index == task_index => match operation.recv(task_receiver) {
             Ok(msg) => {
-                task_queue.take_tasks(msg, &FxHashSet::default());
+                task_queue.take_tasks(msg, &[]);
                 task_queue.recv().ok().map(T::from_worker_msg)
             },
             Err(_) => None,
@@ -144,7 +143,7 @@ pub(crate) fn run_worker_event_loop<T, WorkerMsg, Event>(
     while !scope.is_closing() {
         // Batch all events that are ready.
         // The task queue will throttle non-priority tasks if necessary.
-        match task_queue.take_tasks_and_recv(&FxHashSet::default()) {
+        match task_queue.take_tasks_and_recv(&[]) {
             Err(_) => {
                 #[cfg(feature = "devtools")]
                 if let Ok(message) = devtools_receiver.try_recv() {

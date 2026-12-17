@@ -989,6 +989,9 @@ impl Node {
     /// anywhere below an SVG root must invalidate that root's cached data URL (and
     /// the caches of nested SVG roots, since they are part of the outer serialization).
     pub(crate) fn invalidate_svg_serialization_caches(&self, no_gc: &NoGC) {
+        if !self.owner_doc_unrooted(no_gc).has_svg_root() {
+            return;
+        }
         for ancestor in self.inclusive_ancestors(ShadowIncluding::No) {
             if let Some(svg) = ancestor.downcast::<SVGSVGElement>() {
                 svg.invalidate_cached_serialized_subtree(no_gc);
@@ -2631,6 +2634,9 @@ impl Node {
             for descendant in node.traverse_preorder(ShadowIncluding::Yes) {
                 // Step 3.1. Set inclusiveDescendant’s node document to document.
                 descendant.set_owner_doc(document);
+                if descendant.is::<SVGSVGElement>() {
+                    document.set_has_svg_root();
+                }
 
                 // Step 3.2. If inclusiveDescendant is a shadow root and if any of the following
                 // are true:

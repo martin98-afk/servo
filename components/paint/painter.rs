@@ -19,7 +19,7 @@ use image::RgbaImage;
 use log::{debug, error, info, warn};
 use media::WindowGLContext;
 use paint_api::display_list::{
-    PaintDisplayListInfo, PaintTimingInfo, PaintTimingReport, ScrollType,
+    PaintDisplayListInfo, PaintTimingInfo, PaintTimingReport, ScrollTree, ScrollType,
 };
 use paint_api::rendering_context::RenderingContext;
 use paint_api::viewport_description::ViewportDescription;
@@ -776,23 +776,7 @@ impl Painter {
     fn update_transaction_with_all_scroll_offsets(&self, transaction: &mut Transaction) {
         for webview_renderer in self.webview_renderers.values() {
             for details in webview_renderer.pipelines.values() {
-                for node in details.scroll_tree.nodes.iter() {
-                    let (Some(offset), Some(external_id)) = (node.offset(), node.external_id())
-                    else {
-                        continue;
-                    };
-                    // Skip scroll offsets that are zero, as they are the default.
-                    if offset == LayoutVector2D::zero() {
-                        continue;
-                    }
-                    transaction.set_scroll_offsets(
-                        external_id,
-                        vec![SampledScrollOffset {
-                            offset,
-                            generation: 0,
-                        }],
-                    );
-                }
+                append_scroll_offsets_for_scroll_tree(&details.scroll_tree, transaction);
             }
         }
     }
@@ -1125,7 +1109,12 @@ impl Painter {
         }
 
         transaction.set_display_list(epoch, (pipeline_id, built_display_list));
-
+        // Do not limit this to the scroll offsets of the pipeline being updated: WebRender's
+        // scene rebuilding resets scroll offsets for the entire spatial tree on every
+        // `set_display_list` and Servo does not enable the sampler, so the previous scene's
+        // offsets are not preserved. Sending only the updated pipeline's offsets would reset
+        // every other pipeline's scroll position (same webview iframes, other webviews) to
+        // zero until the next scroll, so all offsets are resent on every transaction.
         self.update_transaction_with_all_scroll_offsets(&mut transaction);
         self.send_transaction(transaction);
     }
@@ -1605,6 +1594,26 @@ impl Painter {
             .values()
             .map(|renderer| renderer.scroll_trees_memory_usage(ops))
             .sum::<usize>()
+    }
+}
+
+/// Send the scroll offsets of all active scroll nodes in the given scroll tree to WebRender.
+fn append_scroll_offsets_for_scroll_tree(scroll_tree: &ScrollTree, transaction: &mut Transaction) {
+    for node in scroll_tree.nodes.iter() {
+        let (Some(offset), Some(external_id)) = (node.offset(), node.external_id()) else {
+            continue;
+        };
+        // Skip scroll offsets that are zero, as they are the default.
+        if offset == LayoutVector2D::zero() {
+            continue;
+        }
+        transaction.set_scroll_offsets(
+            external_id,
+            vec![SampledScrollOffset {
+                offset,
+                generation: 0,
+            }],
+        );
     }
 }
 

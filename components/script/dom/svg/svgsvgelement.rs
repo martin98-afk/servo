@@ -57,6 +57,7 @@ impl SVGSVGElement {
         prefix: Option<Prefix>,
         document: &Document,
     ) -> SVGSVGElement {
+        document.set_has_svg_root();
         SVGSVGElement {
             svggraphicselement: SVGGraphicsElement::new_inherited(local_name, prefix, document),
             uuid: Uuid::new_v4(),

@@ -503,12 +503,13 @@ impl EventTarget {
         }
     }
 
-    pub(crate) fn get_listeners_for(&self, type_: &Atom) -> EventListeners {
+    pub(crate) fn get_listeners_for(&self, type_: &Atom) -> Option<EventListeners> {
         self.handlers
             .borrow()
             .as_ref()
             .and_then(|handlers| handlers.get(type_))
-            .map_or(EventListeners(vec![]), |listeners| listeners.clone())
+            .filter(|listeners| listeners.has_listeners())
+            .map(|listeners| listeners.clone())
     }
 
     pub(crate) fn remove_all_listeners(&self, cx: &JSContext) {
@@ -622,9 +623,11 @@ impl EventTarget {
 
     /// Determines if there are any non-passive listeners for a given event type.
     pub(crate) fn has_non_passive_listener(&self, type_: &Atom) -> bool {
-        self.get_listeners_for(type_)
-            .iter()
-            .any(|listener| !self.is_passive(listener))
+        self.handlers
+            .borrow()
+            .as_ref()
+            .and_then(|handlers| handlers.get(type_))
+            .is_some_and(|listeners| listeners.iter().any(|listener| !self.is_passive(listener)))
     }
 
     fn get_inline_event_listener(

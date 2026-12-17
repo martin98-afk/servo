@@ -752,6 +752,8 @@ pub(crate) struct Document {
     favicon: RefCell<Option<Image>>,
     /// Whether an explicit `<link rel="icon">` was ever found in this [`Document`].
     ever_had_favicon_link: Cell<bool>,
+    /// Whether this document has ever had an `<svg>` root element created in it.
+    has_svg_root: Cell<bool>,
 
     /// All websockets created that are associated with this document.
     websockets: DOMTracker<WebSocket>,
@@ -4618,6 +4620,7 @@ impl Document {
             creation_sandboxing_flag_set: Cell::new(creation_sandboxing_flag_set),
             favicon: RefCell::new(None),
             ever_had_favicon_link: Cell::new(false),
+            has_svg_root: Cell::new(false),
             websockets: DOMTracker::new(),
             active_media_elements: Default::default(),
             audio_contexts: Default::default(),
@@ -5794,6 +5797,14 @@ impl Document {
 
     pub(crate) fn set_ever_had_favicon_link(&self, value: bool) {
         self.ever_had_favicon_link.set(value);
+    }
+
+    pub(crate) fn has_svg_root(&self) -> bool {
+        self.has_svg_root.get()
+    }
+
+    pub(crate) fn set_has_svg_root(&self) {
+        self.has_svg_root.set(true);
     }
 
     /// <https://w3c.github.io/editing/docs/execCommand/#state-override>

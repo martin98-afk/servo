@@ -152,7 +152,7 @@ impl DiskCache {
             // we lock the metadata before we update the sqlite database so that
             // the database and metadata are consistent when this lock is released.
             let mut inner = self.inner.lock().await;
-            let (bytes, new_size) = {
+            let bytes = {
                 let _span = profile_traits::trace_span!("query disk cache").entered();
                 let (query, query_values) = Query::select()
                     .columns([DiskCacheTable::Data])
@@ -178,23 +178,17 @@ impl DiskCache {
                     return None;
                 }
 
-                (data, self.get_disk_cache_total_size(&inner.db))
+                data
             };
 
+            // Update the metadata and the cached size.
+            if let Some(entry_index) = inner
+                .entries
+                .iter()
+                .position(|metadata| metadata.key == key)
             {
-                // update the metadata
-                let entry_index = inner
-                    .entries
-                    .iter()
-                    .position(|metadata| metadata.key == key);
-                if let Some(entry_index) = entry_index {
-                    inner.entries.remove(entry_index);
-                }
-                if let Some(new_size) = new_size {
-                    inner.size = new_size;
-                } else {
-                    error!("Could not get disk cache size");
-                }
+                let removed = inner.entries.remove(entry_index).unwrap();
+                inner.size = inner.size.saturating_sub(removed.size);
             }
             bytes
         };
@@ -257,14 +251,21 @@ impl DiskCache {
 
             if let Err(e) = inner.db.execute(query.as_str(), &*params.as_params()) {
                 error!("Could not insert cache data. Error {}", e);
+                return;
+            }
+            if let Some(index) = inner
+                .entries
+                .iter()
+                .position(|metadata| metadata.key == key)
+            {
+                let old = inner.entries.remove(index).unwrap();
+                inner.size = inner.size.saturating_sub(old.size);
             }
             inner.entries.push_back(DiskCacheMetadata {
                 key,
                 size: data_size,
             });
-            if let Some(new_cache_size) = self.get_disk_cache_total_size(&inner.db) {
-                inner.size = new_cache_size;
-            }
+            inner.size += data_size;
         }
         self.delete_until_cache_size().await;
     }
@@ -293,28 +294,6 @@ impl DiskCache {
             .is_err()
         {
             error!("Could not delete old disk cache entries");
-        }
-    }
-
-    /// Queries the current disk cache size from the sql database.
-    #[servo_tracing::instrument(skip(self))]
-    fn get_disk_cache_total_size(&self, conn: &rusqlite::Connection) -> Option<usize> {
-        let (size, size_values) = Query::select()
-            .expr(Expr::col(DiskCacheTable::Size).sum())
-            .from(DiskCacheTable::Table)
-            .build_rusqlite(SqliteQueryBuilder);
-        let Ok(mut st) = conn.prepare(size.as_str()) else {
-            return None;
-        };
-
-        // According to the sqlite documentation we will return NULL on an empty table.
-        let query_result =
-            st.query_one(&*size_values.as_params(), |row| Ok(row.get(0).unwrap_or(0)));
-        if let Err(query_result) = query_result {
-            error!("Could nto get new sum size {}", query_result);
-            None
-        } else {
-            query_result.ok()
         }
     }
 

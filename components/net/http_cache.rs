@@ -34,7 +34,7 @@ use servo_arc::Arc;
 use servo_config::pref;
 use servo_url::ServoUrl;
 use tokio::sync::mpsc::{UnboundedSender as TokioSender, unbounded_channel as unbounded};
-use tokio::sync::{OwnedRwLockWriteGuard, RwLock as TokioRwLock};
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock as TokioRwLock};
 
 use crate::disk_cache::DiskCache;
 use crate::fetch::methods::{Data, DoneChannel};
@@ -1175,8 +1175,29 @@ impl HttpCache {
         if let Ok(value) = guard_or_value {
             return CachedResourcesOrGuard::Value(value.write_owned().await);
         }
-        let guard = guard_or_value.unwrap_err();
+        self.finish_cache_miss(entry_key, guard_or_value.unwrap_err())
+            .await
+    }
 
+    /// Like [`Self::get_or_guard`], but returns a read guard for cache hits, so that
+    /// concurrent cache hits on the same entry don't serialize on a write lock.
+    #[servo_tracing::instrument(skip(self))]
+    pub async fn get_or_read_guard(&self, entry_key: CacheKey) -> CachedResourcesOrGuard<'_> {
+        let guard_or_value = self.entries.get_value_or_guard_async(&entry_key).await;
+        if let Ok(value) = guard_or_value {
+            return CachedResourcesOrGuard::ReadValue(value.read_owned().await);
+        }
+        self.finish_cache_miss(entry_key, guard_or_value.unwrap_err())
+            .await
+    }
+
+    /// Handle a cache miss: fill the entry from the disk cache if possible, otherwise
+    /// return the placeholder guard so that the caller can insert the response itself.
+    async fn finish_cache_miss<'a>(
+        &'a self,
+        entry_key: CacheKey,
+        guard: QuickCachePlaceholderGuard<'a>,
+    ) -> CachedResourcesOrGuard<'a> {
         if let Some(disk_cache) = &self.disk_cache {
             if let Some(response) = disk_cache.get(entry_key).await {
                 if guard.insert(response.clone()).is_err() {
@@ -1200,6 +1221,8 @@ impl HttpCache {
 pub enum CachedResourcesOrGuard<'a> {
     /// The value of the resource in the cache.
     Value(OwnedRwLockWriteGuard<Vec<CachedResource>>),
+    /// A read-only view of the value of the resource in the cache.
+    ReadValue(OwnedRwLockReadGuard<Vec<CachedResource>>),
     /// A guard that blocks requests to the cache entry this guard is for.
     Guard(QuickCachePlaceholderGuard<'a>),
 }
@@ -1277,6 +1300,8 @@ impl<'a> CachedResourcesOrGuard<'a> {
                     error!("Could not insert into cache");
                 }
             },
+            // A read guard is only handed out for cache hits, which never insert.
+            CachedResourcesOrGuard::ReadValue(_) => unreachable!(),
         }
     }
 
@@ -1287,6 +1312,8 @@ impl<'a> CachedResourcesOrGuard<'a> {
                 Some(owned_rw_lock_write_guard.as_mut())
             },
             CachedResourcesOrGuard::Guard(_) => None,
+            // A read guard is only handed out for cache hits, which never mutate.
+            CachedResourcesOrGuard::ReadValue(_) => unreachable!(),
         }
     }
 }

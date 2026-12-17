@@ -17,7 +17,6 @@ use net_traits::FetchResponseMsg;
 use net_traits::image_cache::ImageCacheResponseMessage;
 use profile_traits::mem::{self as profile_mem, OpaqueSender, ReportsChan};
 use profile_traits::time::{self as profile_time};
-use rustc_hash::FxHashSet;
 use script_traits::{Painter, ScriptThreadMessage};
 use servo_base::generic_channel::{GenericCallback, GenericSender, RoutedReceiver};
 use servo_base::id::{PipelineId, WebViewId};
@@ -472,7 +471,7 @@ impl ScriptThreadReceivers {
         &self,
         task_queue: &TaskQueue<MainThreadScriptMsg>,
         timer_scheduler: &TimerScheduler,
-        fully_active: &FxHashSet<PipelineId>,
+        fully_active: &[PipelineId],
     ) -> MixedMessage {
         let mut select = Select::new();
 
@@ -544,7 +543,7 @@ impl ScriptThreadReceivers {
     pub(crate) fn try_recv(
         &self,
         task_queue: &TaskQueue<MainThreadScriptMsg>,
-        fully_active: &FxHashSet<PipelineId>,
+        fully_active: &[PipelineId],
     ) -> Option<MixedMessage> {
         if let Ok(message) = self.constellation_receiver.try_recv() {
             let message = message

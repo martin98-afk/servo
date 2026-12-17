@@ -788,3 +788,184 @@ fn test_svg_rasterize_zero_size_fallback() {
         RasterizationResult::InvalidSvgParameters
     ));
 }
+
+/// A PNG header (signature + IHDR chunk) that is enough for the metadata parser to read the
+/// dimensions of, but much too small to be a decodable image.
+fn png_header(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    bytes.extend_from_slice(&13u32.to_be_bytes());
+    bytes.extend_from_slice(b"IHDR");
+    bytes.extend_from_slice(&width.to_be_bytes());
+    bytes.extend_from_slice(&height.to_be_bytes());
+    bytes
+}
+
+/// A JPEG stream whose `SOF0` marker only appears at `first_chunk_len`, so that parsing a
+/// prefix of that length fails but parsing the whole stream succeeds.
+fn jpeg_bytes_with_late_sof(
+    first_chunk_len: usize,
+    total_len: usize,
+    width: u16,
+    height: u16,
+) -> Vec<u8> {
+    assert!(first_chunk_len + 9 <= total_len);
+    let mut bytes = vec![0u8; total_len];
+    bytes[0] = 0xff;
+    bytes[1] = 0xd8;
+    bytes[2] = 0xff;
+    bytes[3] = 0xe0;
+    // A segment length that makes the parser seek exactly to `first_chunk_len`.
+    bytes[4..6].copy_from_slice(&((first_chunk_len - 4) as u16).to_be_bytes());
+    bytes[first_chunk_len] = 0xff;
+    bytes[first_chunk_len + 1] = 0xc0;
+    // The parser skips the segment length and the sample precision before reading these.
+    let height_offset = first_chunk_len + 5;
+    bytes[height_offset..height_offset + 2].copy_from_slice(&height.to_be_bytes());
+    bytes[height_offset + 2..height_offset + 4].copy_from_slice(&width.to_be_bytes());
+    bytes
+}
+
+/// Drain the listener until the terminal image response or a timeout, returning every
+/// reported `MetadataLoaded` dimension in order.
+fn recv_metadata_messages(receiver: &Receiver<ImageResponse>) -> Vec<(u32, u32)> {
+    let mut metadatas = Vec::new();
+    loop {
+        match receiver.recv_timeout(Duration::from_millis(500)) {
+            Ok(ImageResponse::MetadataLoaded(metadata)) => {
+                metadatas.push((metadata.width, metadata.height));
+            },
+            Ok(_) => break,
+            Err(_) => break,
+        }
+    }
+    metadatas
+}
+
+#[test]
+fn test_metadata_loaded_once_for_response_below_threshold_at_eof() {
+    let (cache, _key_receiver) = create_test_image_cache();
+    let url = ServoUrl::parse("http://example.com/small.png").unwrap();
+    let origin = mock_origin();
+
+    let id = match cache.get_cached_image_status(url, &origin, None) {
+        ImageCacheResult::ReadyForRequest(id) => id,
+        _ => panic!("Expected ReadyForRequest"),
+    };
+
+    let (sender, receiver) = unbounded();
+    cache.add_listener(create_test_listener(id, sender));
+
+    cache.notify_pending_response(
+        id,
+        FetchResponseMsg::ProcessResponse(create_request_id(), Ok(create_test_metadata(None))),
+    );
+
+    // A 24 byte PNG header is enough for the metadata parser, but well below the threshold
+    // used while loading, so nothing is reported before EOF.
+    let bytes = png_header(7, 5);
+    assert!(bytes.len() < 1024);
+    cache.notify_pending_response(
+        id,
+        FetchResponseMsg::ProcessResponseChunk(create_request_id(), bytes.into()),
+    );
+    assert!(
+        receiver.recv_timeout(Duration::from_millis(100)).is_err(),
+        "metadata must not be reported for a chunk below the parsing threshold"
+    );
+
+    cache.notify_pending_response(
+        id,
+        FetchResponseMsg::ProcessResponseEOF(create_request_id(), Ok(()), create_timing()),
+    );
+
+    assert_eq!(recv_metadata_messages(&receiver), vec![(7, 5)]);
+}
+
+#[test]
+fn test_metadata_loaded_once_when_chunks_cross_threshold() {
+    let (cache, _key_receiver) = create_test_image_cache();
+    let url = ServoUrl::parse("http://example.com/crossing.png").unwrap();
+    let origin = mock_origin();
+
+    let id = match cache.get_cached_image_status(url, &origin, None) {
+        ImageCacheResult::ReadyForRequest(id) => id,
+        _ => panic!("Expected ReadyForRequest"),
+    };
+
+    let (sender, receiver) = unbounded();
+    cache.add_listener(create_test_listener(id, sender));
+
+    cache.notify_pending_response(
+        id,
+        FetchResponseMsg::ProcessResponse(create_request_id(), Ok(create_test_metadata(None))),
+    );
+
+    let mut bytes = png_header(11, 3);
+    bytes.resize(1200, 0);
+
+    // The first chunk stays below the initial threshold of 1024 bytes.
+    cache.notify_pending_response(
+        id,
+        FetchResponseMsg::ProcessResponseChunk(create_request_id(), bytes[..600].to_vec().into()),
+    );
+    assert!(
+        receiver.recv_timeout(Duration::from_millis(100)).is_err(),
+        "metadata must not be reported before the buffered length reaches the threshold"
+    );
+
+    // The second chunk pushes the buffer over the threshold, triggering exactly one parse.
+    cache.notify_pending_response(
+        id,
+        FetchResponseMsg::ProcessResponseChunk(create_request_id(), bytes[600..].to_vec().into()),
+    );
+    assert_eq!(recv_metadata_messages(&receiver), vec![(11, 3)]);
+}
+
+#[test]
+fn test_metadata_parsing_retries_after_failure() {
+    let (cache, _key_receiver) = create_test_image_cache();
+    let url = ServoUrl::parse("http://example.com/late-header.jpeg").unwrap();
+    let origin = mock_origin();
+
+    let id = match cache.get_cached_image_status(url, &origin, None) {
+        ImageCacheResult::ReadyForRequest(id) => id,
+        _ => panic!("Expected ReadyForRequest"),
+    };
+
+    let (sender, receiver) = unbounded();
+    cache.add_listener(create_test_listener(id, sender));
+
+    cache.notify_pending_response(
+        id,
+        FetchResponseMsg::ProcessResponse(create_request_id(), Ok(create_test_metadata(None))),
+    );
+
+    let first_chunk_len = 1024;
+    let bytes = jpeg_bytes_with_late_sof(first_chunk_len, 2048, 13, 17);
+
+    // The first parse attempt happens once the buffer reaches the initial threshold, and
+    // fails because the `SOF0` marker is not part of the first chunk yet.
+    cache.notify_pending_response(
+        id,
+        FetchResponseMsg::ProcessResponseChunk(
+            create_request_id(),
+            bytes[..first_chunk_len].to_vec().into(),
+        ),
+    );
+    assert!(
+        receiver.recv_timeout(Duration::from_millis(100)).is_err(),
+        "a failed parse attempt must not report metadata"
+    );
+
+    // Once the buffer has doubled the length of the last attempt, the metadata is retried
+    // and succeeds exactly once.
+    cache.notify_pending_response(
+        id,
+        FetchResponseMsg::ProcessResponseChunk(
+            create_request_id(),
+            bytes[first_chunk_len..].to_vec().into(),
+        ),
+    );
+    assert_eq!(recv_metadata_messages(&receiver), vec![(13, 17)]);
+}

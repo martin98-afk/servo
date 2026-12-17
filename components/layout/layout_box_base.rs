@@ -132,7 +132,9 @@ impl LayoutBoxBase {
     }
 
     pub(crate) fn set_fragment(&self, fragment: Fragment) {
-        *self.fragments.borrow_mut() = vec![fragment];
+        let mut fragments = self.fragments.borrow_mut();
+        fragments.clear();
+        fragments.push(fragment);
     }
 
     pub(crate) fn clear_fragments(&self) {

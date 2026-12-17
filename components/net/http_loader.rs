@@ -108,8 +108,8 @@ use crate::fetch::methods::{
 };
 use crate::hsts::HstsList;
 use crate::http_cache::{
-    CacheKey, CachedResourcesOrGuard, HttpCache, ValidationStatus, construct_response,
-    invalidate_cached_resources, refresh,
+    CacheKey, CachedResource, CachedResourcesOrGuard, HttpCache, ValidationStatus,
+    construct_response, invalidate_cached_resources, refresh,
 };
 use crate::resource_thread::{AuthCache, AuthCacheEntry};
 use crate::websocket_loader::start_websocket;
@@ -1892,89 +1892,119 @@ async fn block_for_cache_ready<'a>(
     response: &mut Option<Response>,
 ) -> CachedResourcesOrGuard<'a> {
     let entry_key = CacheKey::new(http_request);
-    let guard_result = context.state.http_cache.get_or_guard(entry_key).await;
+    let guard_result = context.state.http_cache.get_or_read_guard(entry_key).await;
 
     match guard_result {
         CachedResourcesOrGuard::Guard(_) => {
             *done_chan = None;
         },
         CachedResourcesOrGuard::Value(ref cached_resources) => {
-            // TODO(#33616): Step 8.23 Set httpCache to the result of determining the
-            // HTTP cache partition, given httpRequest.
-            // Step 8.25.1 Set storedResponse to the result of selecting a response from the httpCache,
-            //              possibly needing validation, as per the "Constructing Responses from Caches"
-            //              chapter of HTTP Caching, if any.
-            let stored_response = construct_response(http_request, done_chan, cached_resources);
-            // Step 8.25.2 If storedResponse is non-null, then:
-            if let Some(response_from_cache) = stored_response {
-                let validation_status = &response_from_cache.validation_status;
-                let revalidation_guard = &response_from_cache.revalidation_guard;
-
-                // Substep 1, 2, 3, 4
-                let (cached_response, needs_synchronous_revalidation) =
-                    match (http_request.cache_mode, &http_request.mode) {
-                        (CacheMode::ForceCache, _) => (Some(response_from_cache.response), false),
-                        (CacheMode::OnlyIfCached, &RequestMode::SameOrigin) => {
-                            (Some(response_from_cache.response), false)
-                        },
-                        (CacheMode::OnlyIfCached, _) |
-                        (CacheMode::NoStore, _) |
-                        (CacheMode::Reload, _) => (None, false),
-                        (_, _) => (
-                            Some(response_from_cache.response),
-                            *validation_status ==
-                                (ValidationStatus::Stale {
-                                    revalidate_in_background: false,
-                                }),
-                        ),
-                    };
-
-                if needs_synchronous_revalidation {
-                    *revalidating_flag = true;
-                    let response_headers = &cached_response
-                        .as_ref()
-                        .expect("needs_synchronous_revalidation implies a cached response")
-                        .headers;
-                    // Substep 5
-                    if let Some(http_date) = response_headers.typed_get::<LastModified>() {
-                        let http_date: SystemTime = http_date.into();
-                        http_request
-                            .headers
-                            .typed_insert(IfModifiedSince::from(http_date));
-                    }
-                    if let Some(entity_tag) = response_headers.get(header::ETAG) {
-                        http_request
-                            .headers
-                            .insert(header::IF_NONE_MATCH, entity_tag.clone());
-                    }
-                } else {
-                    // Substep 6
-                    // If it's a stale-while-revalidate response, also refresh it in the background.
-                    let revalidate_in_background = *validation_status ==
-                        (ValidationStatus::Stale {
-                            revalidate_in_background: true,
-                        });
-                    if revalidate_in_background && cached_response.is_some() {
-                        spawn_stale_while_revalidate(
-                            context,
-                            http_request,
-                            revalidation_guard.clone(),
-                        );
-                    }
-                    *response = cached_response;
-                    if let Some(response) = response {
-                        response.cache_state = CacheState::Local;
-                    }
-                }
-                if response.is_none() {
-                    // Ensure the done chan is not set if we're not using the cached response,
-                    // as the cache might have set it to Some if it constructed a pending response.
-                    *done_chan = None;
-                }
-            }
+            handle_cached_response(
+                cached_resources.as_slice(),
+                context,
+                http_request,
+                done_chan,
+                revalidating_flag,
+                response,
+            );
+        },
+        CachedResourcesOrGuard::ReadValue(ref cached_resources) => {
+            handle_cached_response(
+                cached_resources.as_slice(),
+                context,
+                http_request,
+                done_chan,
+                revalidating_flag,
+                response,
+            );
         },
     }
     guard_result
+}
+
+/// Handle the cached resources of a cache hit for `http_request`, setting `response`
+/// and `done_chan` according to the cache mode and validation status.
+fn handle_cached_response(
+    cached_resources: &[CachedResource],
+    context: &FetchContext,
+    http_request: &mut Request,
+    done_chan: &mut DoneChannel,
+    revalidating_flag: &mut bool,
+    response: &mut Option<Response>,
+) {
+    // TODO(#33616): Step 8.23 Set httpCache to the result of determining the
+    // HTTP cache partition, given httpRequest.
+    // Step 8.25.1 Set storedResponse to the result of selecting a response from the httpCache,
+    //              possibly needing validation, as per the "Constructing Responses from Caches"
+    //              chapter of HTTP Caching, if any.
+    let stored_response = construct_response(http_request, done_chan, cached_resources);
+    // Step 8.25.2 If storedResponse is non-null, then:
+    if let Some(response_from_cache) = stored_response {
+        let validation_status = &response_from_cache.validation_status;
+        let revalidation_guard = &response_from_cache.revalidation_guard;
+
+        // Substep 1, 2, 3, 4
+        let (cached_response, needs_synchronous_revalidation) =
+            match (http_request.cache_mode, &http_request.mode) {
+                (CacheMode::ForceCache, _) => (Some(response_from_cache.response), false),
+                (CacheMode::OnlyIfCached, &RequestMode::SameOrigin) => {
+                    (Some(response_from_cache.response), false)
+                },
+                (CacheMode::OnlyIfCached, _) |
+                (CacheMode::NoStore, _) |
+                (CacheMode::Reload, _) => (None, false),
+                (_, _) => (
+                    Some(response_from_cache.response),
+                    *validation_status ==
+                        (ValidationStatus::Stale {
+                            revalidate_in_background: false,
+                        }),
+                ),
+            };
+
+        if needs_synchronous_revalidation {
+            *revalidating_flag = true;
+            let response_headers = &cached_response
+                .as_ref()
+                .expect("needs_synchronous_revalidation implies a cached response")
+                .headers;
+            // Substep 5
+            if let Some(http_date) = response_headers.typed_get::<LastModified>() {
+                let http_date: SystemTime = http_date.into();
+                http_request
+                    .headers
+                    .typed_insert(IfModifiedSince::from(http_date));
+            }
+            if let Some(entity_tag) = response_headers.get(header::ETAG) {
+                http_request
+                    .headers
+                    .insert(header::IF_NONE_MATCH, entity_tag.clone());
+            }
+        } else {
+            // Substep 6
+            // If it's a stale-while-revalidate response, also refresh it in the background.
+            let revalidate_in_background = *validation_status ==
+                (ValidationStatus::Stale {
+                    revalidate_in_background: true,
+                });
+            if revalidate_in_background && cached_response.is_some() {
+                spawn_stale_while_revalidate(
+                    context,
+                    http_request,
+                    revalidation_guard.clone(),
+                );
+            }
+            *response = cached_response;
+            if let Some(response) = response {
+                response.cache_state = CacheState::Local;
+            }
+        }
+        if response.is_none() {
+            // Ensure the done chan is not set if we're not using the cached response,
+            // as the cache might have set it to Some if it constructed a pending response.
+            *done_chan = None;
+        }
+    }
 }
 
 /// The cached (stale) response has already been returned to the caller; here we
@@ -2394,6 +2424,19 @@ async fn http_network_fetch(
         }
     };
 
+    #[cfg(feature = "devtools")]
+    let devtools_enabled = context.devtools_chan.is_some();
+    #[cfg(not(feature = "devtools"))]
+    let devtools_enabled = false;
+    // Only keep a copy of the response body in the net process when something may read it:
+    // the http-cache, subresource integrity checks, preload reuse, or devtools.
+    let keep_body = (pref!(network_http_cache_enabled) &&
+        request.method == Method::GET &&
+        request.cache_mode != CacheMode::NoStore) ||
+        !request.integrity_metadata.is_empty() ||
+        request.preload_id.is_some() ||
+        devtools_enabled;
+
     let prealloc_size: usize = if let Some(possible_length) = response_stream
         .headers()
         .get(http::header::CONTENT_LENGTH)
@@ -2415,7 +2458,11 @@ async fn http_network_fetch(
     }
     .min(pref!(network_max_content_length) as usize);
     let _ = done_sender.send(Data::ContentLength(prealloc_size));
-    *response_body.lock() = ResponseBody::Receiving(Vec::with_capacity(prealloc_size));
+    *response_body.lock() = ResponseBody::Receiving(if keep_body {
+        Vec::with_capacity(prealloc_size)
+    } else {
+        Vec::new()
+    });
 
     let backpressure_state: Option<BackpressureState> =
         if let (Some(backpressure_receiver), BackpressureMode::Controlled { initial_bytes }) = (
@@ -2450,6 +2497,7 @@ async fn http_network_fetch(
             cancellation_listener,
             backpressure_state,
             timing_ptr2,
+            keep_body,
             #[cfg(feature = "devtools")]
             devtools_context,
         )
@@ -2508,6 +2556,7 @@ async fn handle_response_stream(
     cancellation_listener: StdArc<CancellationListener>,
     mut backpressure_state: Option<BackpressureState>,
     timing_ptr: ResourceFetchTimingContainer,
+    keep_body: bool,
     #[cfg(feature = "devtools")] devtools_context: ResponseDevtoolsContext,
 ) {
     let mut body_stream = response_stream.into_body();
@@ -2530,7 +2579,9 @@ async fn handle_response_stream(
             }
 
             if let ResponseBody::Receiving(ref mut body) = *response_body2.lock() {
-                body.extend_from_slice(&chunk);
+                if keep_body {
+                    body.extend_from_slice(&chunk);
+                }
                 let guard = backpressure_state
                     .as_mut()
                     .and_then(|s| s.guard.take());
@@ -2587,8 +2638,10 @@ async fn handle_response_stream(
             ResponseBody::Receiving(ref mut body) => std::mem::take(body),
             _ => vec![],
         };
-        // This allocation may be retained by the http-cache.
-        completed_body.shrink_to_fit();
+        if keep_body {
+            // This allocation may be retained by the http-cache.
+            completed_body.shrink_to_fit();
+        }
         // If devtools is disabled avoid cloning, since the result would
         // be unused anyway.
         #[cfg(feature = "devtools")]
