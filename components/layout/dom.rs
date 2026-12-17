@@ -81,10 +81,6 @@ impl InnerDOMLayoutData {
         data
     }
 
-    fn fragments(&self) -> Vec<Fragment> {
-        self.with_fragments(<[Fragment]>::to_vec)
-    }
-
     /// Run `callback` on the fragments without cloning them. Calls the callback on the empty array if the node has no box.
     fn with_fragments<T>(&self, callback: impl Fn(&[Fragment]) -> T) -> T {
         let self_box = self.self_box.borrow();
@@ -531,6 +527,8 @@ pub(crate) trait NodeExt<'dom> {
 
     fn ensure_inner_layout_data(&self) -> AtomicRefMut<'dom, InnerDOMLayoutData>;
     fn inner_layout_data(&self) -> Option<AtomicRef<'dom, InnerDOMLayoutData>>;
+    /// Return a weak reference to the layout box of this node, if it has one.
+    fn anchor_weak_box(&self) -> Option<WeakLayoutBox>;
     fn inner_layout_data_mut(&self) -> Option<AtomicRefMut<'dom, InnerDOMLayoutData>>;
     fn box_slot(&self) -> BoxSlot<'dom>;
 
@@ -555,7 +553,11 @@ pub(crate) trait NodeExt<'dom> {
     /// based on whether it has a [`LayoutBox`] and what kind.
     fn rendering_type(&self) -> NodeRenderingType;
 
-    fn fragments_for_pseudo(&self, pseudo_element: Option<PseudoElement>) -> Vec<Fragment>;
+    fn with_fragments_for_pseudo<T>(
+        &self,
+        pseudo_element: Option<PseudoElement>,
+        callback: impl Fn(&[Fragment]) -> T,
+    ) -> T;
 
     /// Run `callback` on the fragments without cloning them. Calls the callback on the empty array if the node has no box.
     fn with_fragments<T>(&self, callback: impl Fn(&[Fragment]) -> T) -> T;
@@ -711,6 +713,14 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
         })
     }
 
+    fn anchor_weak_box(&self) -> Option<WeakLayoutBox> {
+        self.inner_layout_data()?
+            .self_box
+            .borrow()
+            .as_ref()
+            .map(|layout_box| layout_box.downgrade())
+    }
+
     fn inner_layout_data_mut(&self) -> Option<AtomicRefMut<'dom, InnerDOMLayoutData>> {
         self.layout_data().map(|data| {
             data.as_any()
@@ -814,16 +824,20 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
         }
     }
 
-    fn fragments_for_pseudo(&self, pseudo_element: Option<PseudoElement>) -> Vec<Fragment> {
+    fn with_fragments_for_pseudo<T>(
+        &self,
+        pseudo_element: Option<PseudoElement>,
+        callback: impl Fn(&[Fragment]) -> T,
+    ) -> T {
         let Some(layout_data) = self.inner_layout_data() else {
-            return vec![];
+            return callback(&[]);
         };
         match pseudo_element {
             Some(pseudo_element) => layout_data
                 .pseudo_layout_data(pseudo_element)
-                .map(|pseudo_layout_data| pseudo_layout_data.borrow().fragments())
-                .unwrap_or_default(),
-            None => layout_data.fragments(),
+                .map(|pseudo_layout_data| pseudo_layout_data.borrow().with_fragments(&callback))
+                .unwrap_or_else(|| callback(&[])),
+            None => layout_data.with_fragments(&callback),
         }
     }
 

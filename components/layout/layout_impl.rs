@@ -1387,6 +1387,7 @@ impl LayoutThread {
             ),
             font_context: self.font_context.clone(),
             iframe_sizes: Mutex::default(),
+            anchor_map: Mutex::default(),
             allow_parallel_layout: rayon_pool.is_some(),
             image_resolver: image_resolver.clone(),
             painter_id: self.webview_id.into(),
@@ -1459,6 +1460,8 @@ impl LayoutThread {
                 compute_damage_and_build_box_tree()
             }
         };
+
+        crate::anchor::collect_anchor_names(root_node, &layout_context);
 
         if damage.contains(LayoutDamage::RebuildStackingContextTree) {
             self.need_new_stacking_context_tree.set(true);

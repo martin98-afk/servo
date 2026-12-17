@@ -31,6 +31,7 @@ use uuid::Uuid;
 use webrender_api::ImageKey;
 use webrender_api::units::{DeviceIntSize, DeviceSize};
 
+use crate::anchor::AnchorMap;
 pub(crate) type CachedImageOrError = Result<CachedImage, ResolveImageError>;
 
 pub(crate) struct LayoutContext<'a> {
@@ -42,6 +43,9 @@ pub(crate) struct LayoutContext<'a> {
 
     /// A collection of `<iframe>` sizes to send back to script.
     pub iframe_sizes: Mutex<IFrameSizes>,
+
+    /// A map of anchor names declared by elements in this layout.
+    pub anchor_map: Mutex<AnchorMap>,
 
     /// An [`ImageResolver`] used for resolving images during box and fragment
     /// tree construction. Later passed to display list construction.

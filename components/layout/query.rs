@@ -436,10 +436,12 @@ pub fn process_resolved_style_request(
         .to_css_string()
     };
 
-    node.fragments_for_pseudo(*pseudo)
-        .first()
-        .map(resolve_for_fragment)
-        .unwrap_or_else(|| computed_style(None))
+    node.with_fragments_for_pseudo(*pseudo, |fragments| {
+        fragments
+            .first()
+            .map(|fragment| resolve_for_fragment(fragment))
+            .unwrap_or_else(|| computed_style(None))
+    })
 }
 
 fn resolved_size_should_be_used_value(fragment: &Fragment) -> bool {
@@ -1408,14 +1410,17 @@ pub fn find_character_offset_in_fragment_descendants(
     stacking_context_tree: &StackingContextTree,
     point_in_viewport: Point2D<Au, CSSPixel>,
 ) -> Option<(OpaqueNode, Utf32CodeUnits)> {
-    let mut search = ClosestFragmentSearch::default();
-    for fragment in &node.fragments_for_pseudo(None) {
-        if let Some(point_in_fragment) =
-            stacking_context_tree.offset_in_fragment(fragment, point_in_viewport)
-        {
-            search.collect_relevant_children(fragment, point_in_fragment);
+    let search = node.with_fragments_for_pseudo(None, |fragments| {
+        let mut search = ClosestFragmentSearch::default();
+        for fragment in fragments {
+            if let Some(point_in_fragment) =
+                stacking_context_tree.offset_in_fragment(fragment, point_in_viewport)
+            {
+                search.collect_relevant_children(fragment, point_in_fragment);
+            }
         }
-    }
+        search
+    });
     search.into_dom_position()
 }
 

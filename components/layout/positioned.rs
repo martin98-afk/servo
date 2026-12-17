@@ -688,9 +688,28 @@ impl IndependentFormattingContext {
 
         let box_offset = style.box_offsets(containing_block.style.writing_mode);
 
+        // Resolve `anchor()` functions in the inset properties into offsets relative to the
+        // containing block. Sides that cannot be resolved keep their existing value, which
+        // is the fallback of the `anchor()` function (if any).
+        let anchor_offsets = crate::anchor::resolve_anchor_offsets(
+            layout_context,
+            &style,
+            containing_block
+                .size
+                .to_physical_size(containing_block_writing_mode),
+        );
+        let anchor_offsets =
+            LogicalSides::from_physical(&anchor_offsets, containing_block_writing_mode);
+
         // When the "static-position rect" doesn't come into play, we do not do any alignment
         // in the inline axis.
-        let inline_box_offsets = box_offset.inline_sides().percentages_relative_to(cbis);
+        let mut inline_box_offsets = box_offset.inline_sides().percentages_relative_to(cbis);
+        if let Some(offset) = anchor_offsets.inline_start {
+            inline_box_offsets.start = AuOrAuto::LengthPercentage(offset);
+        }
+        if let Some(offset) = anchor_offsets.inline_end {
+            inline_box_offsets.end = AuOrAuto::LengthPercentage(offset);
+        }
         let inline_alignment = match inline_box_offsets.either_specified() {
             true => style.get_justify_self().0,
             false => resolved_alignment.inline,
@@ -714,7 +733,13 @@ impl IndependentFormattingContext {
 
         // When the "static-position rect" doesn't come into play, we re-resolve "align-self"
         // against this containing block.
-        let block_box_offsets = box_offset.block_sides().percentages_relative_to(cbbs);
+        let mut block_box_offsets = box_offset.block_sides().percentages_relative_to(cbbs);
+        if let Some(offset) = anchor_offsets.block_start {
+            block_box_offsets.start = AuOrAuto::LengthPercentage(offset);
+        }
+        if let Some(offset) = anchor_offsets.block_end {
+            block_box_offsets.end = AuOrAuto::LengthPercentage(offset);
+        }
         let block_alignment = match block_box_offsets.either_specified() {
             true => style.get_align_self().0,
             false => resolved_alignment.block,
