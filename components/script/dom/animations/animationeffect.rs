@@ -64,20 +64,38 @@ struct SpecifiedTimingProperties {
     easing_function: TimingFunction,
 }
 
+impl SpecifiedTimingProperties {
+    /// <https://drafts.csswg.org/web-animations-1/#calculating-the-active-duration>
+    fn computed_active_duration(&self) -> f64 {
+        let iteration_duration = self.iteration_duration.computed_value();
+        if iteration_duration == 0.0 || self.iteration_count == 0.0 {
+            0.0
+        } else if iteration_duration.is_infinite() || self.iteration_count.is_infinite() {
+            f64::INFINITY
+        } else {
+            iteration_duration * self.iteration_count
+        }
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#end-time>
+    fn computed_end_time(&self) -> f64 {
+        (*self.start_delay + self.computed_active_duration() + *self.end_delay).max(0.0)
+    }
+}
+
 impl AnimationEffect {
     pub(crate) fn new_inherited(window: &Window) -> Self {
         Self {
             reflector: Reflector::new(),
             window: Dom::from_ref(window),
 
-            // The default values of the timing properties specified here don't matter.
-            // There is no way to construct a AnimationEffect without subsequently initializing them,
-            // even if they're not passed to the constructor.
+            // The default values of the timing properties specified here
+            // are the initial values defined by the EffectTiming dictionary.
             specified_timing_properties: DomRefCell::new(SpecifiedTimingProperties {
                 start_delay: Default::default(),
                 end_delay: Default::default(),
-                fill_mode: FillMode::None,
-                iteration_count: Default::default(),
+                fill_mode: FillMode::Auto,
+                iteration_count: 1.0,
                 iteration_start: Default::default(),
                 iteration_duration: IterationDurationOrAuto::Auto,
                 playback_direction: PlaybackDirection::Normal,
@@ -88,6 +106,13 @@ impl AnimationEffect {
 
     pub(crate) fn window(&self) -> &Window {
         &self.window
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#end-time>
+    pub(crate) fn end_time(&self) -> f64 {
+        self.specified_timing_properties
+            .borrow()
+            .computed_end_time()
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#update-the-timing-properties-of-an-animation-effect>
@@ -260,6 +285,11 @@ impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
             specified_timing_properties.fill_mode
         };
 
+        // https://drafts.csswg.org/web-animations-1/#calculating-the-active-duration
+        let active_duration = specified_timing_properties.computed_active_duration();
+        // https://drafts.csswg.org/web-animations-1/#end-time
+        let end_time = specified_timing_properties.computed_end_time();
+
         ComputedEffectTiming {
             parent: EffectTiming {
                 delay: specified_timing_properties.start_delay,
@@ -274,9 +304,10 @@ impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
                 iterationStart: specified_timing_properties.iteration_start,
                 iterations: specified_timing_properties.iteration_count,
             },
+            endTime: Some(end_time),
+            activeDuration: Some(active_duration),
+            startTime: Some(0.0),
             // FIXME: These are just placeholder values
-            endTime: None,
-            activeDuration: None,
             localTime: None,
             progress: None,
             currentIteration: None,
