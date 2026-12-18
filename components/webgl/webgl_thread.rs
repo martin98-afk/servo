@@ -595,9 +595,10 @@ impl WebGLThread {
         let surface = device
             .create_surface(&ctx, surface_access, surface_type)
             .map_err(|err| format!("Failed to create the initial surface: {:?}", err))?;
-        device
-            .bind_surface_to_context(&mut ctx, surface)
-            .map_err(|err| format!("Failed to bind initial surface: {:?}", err))?;
+        if let Err((err, mut surface)) = device.bind_surface_to_context(&mut ctx, surface) {
+            let _ = device.destroy_surface(&mut ctx, &mut surface);
+            return Err(format!("Failed to bind initial surface: {:?}", err));
+        }
         // https://github.com/pcwalton/surfman/issues/7
         device
             .make_context_current(&ctx)
