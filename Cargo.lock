@@ -9373,6 +9373,7 @@ version = "0.9.0"
 dependencies = [
  "criterion",
  "euclid",
+ "gif",
  "ico",
  "image",
  "log",
@@ -9382,6 +9383,7 @@ dependencies = [
  "servo-base",
  "servo-malloc-size-of",
  "webrender_api",
+ "weezl",
 ]
 
 [[package]]

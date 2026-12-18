@@ -6,7 +6,7 @@ use euclid::default::Size2D;
 use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder};
 use pixels::{
-    CorsStatus, DefaultImageCodec, Multiply, flip_y_rgba8_image_inplace, load_from_memory,
+    CorsStatus, DefaultImageCodec, Multiply, Repeat, flip_y_rgba8_image_inplace, load_from_memory,
     multiply_u8_color, rgba8_premultiply_inplace, transform_inplace, unmultiply_inplace,
 };
 
@@ -100,6 +100,33 @@ fn test_decoded_image_premultiplication() {
             255
         ]
     );
+}
+
+#[test]
+fn test_gif_decoder_accepts_browser_compatible_code_width_transitions() {
+    let codec = DefaultImageCodec::default();
+    let tolerant_gif = include_bytes!("../../../tests/pixels-fixtures/chrome-tolerated-lzw.gif");
+    let decoded = load_from_memory(&codec, tolerant_gif, CorsStatus::Safe)
+        .expect("browser-compatible GIF with TIFF-style LZW code widths decodes");
+
+    assert_eq!(decoded.metadata.width, 120);
+    assert_eq!(decoded.metadata.height, 120);
+    assert_eq!(decoded.frames.len(), 4);
+    assert_eq!(decoded.frames[0].byte_range.len(), 120 * 120 * 4);
+    assert_eq!(decoded.frames[1].byte_range.len(), 120 * 120 * 4);
+    assert!(matches!(decoded.loop_count, Some(Repeat::Infinite)));
+}
+
+#[test]
+fn test_gif_decoder_preserves_standard_gif_code_width_transitions() {
+    let codec = DefaultImageCodec::default();
+    let standard_gif = include_bytes!("../../../tests/wpt/tests/images/anim-gr.gif");
+    let decoded = load_from_memory(&codec, standard_gif, CorsStatus::Safe)
+        .expect("standard GIF LZW code widths continue to decode");
+
+    assert_eq!(decoded.metadata.width, 100);
+    assert_eq!(decoded.metadata.height, 50);
+    assert_eq!(decoded.frames.len(), 2);
 }
 
 #[test]

@@ -15,6 +15,7 @@ path = "lib.rs"
 
 [dependencies]
 euclid = { workspace = true }
+gif-format = { package = "gif", version = "0.14" }
 ico = { workspace = true }
 image = { workspace = true }
 log = { workspace = true }
@@ -23,6 +24,7 @@ malloc_size_of_derive = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 servo-base = { workspace = true }
 webrender_api = { workspace = true }
+weezl = "0.1"
 
 [dev-dependencies]
 criterion = { workspace = true, features = ["html_reports"] }
