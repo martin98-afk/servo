@@ -32,6 +32,7 @@ bytes = { workspace = true }
 content-security-policy = { workspace = true }
 cookie = { workspace = true }
 crossbeam-channel = { workspace = true }
+cssparser = { workspace = true }
 data-url = { workspace = true }
 devtools_traits = { workspace = true, optional = true }
 embedder_traits = { workspace = true }
@@ -83,7 +84,9 @@ sea-query = { workspace = true }
 sea-query-rusqlite = { workspace = true }
 sha1 = { workspace = true }
 sha2 = { workspace = true }
+simplecss = { workspace = true }
 smallvec = { workspace = true }
+svgtypes = { workspace = true }
 tempfile = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true, features = ["fs", "macros", "rt-multi-thread", "sync", "time"] }

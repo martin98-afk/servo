@@ -149,6 +149,8 @@ impl HitTestItemDetails {
 pub(crate) struct DisplayListBuilder<'a> {
     /// The [`FragmentTree`] that we are building a display list for.
     fragment_tree: &'a FragmentTree,
+    /// 仅跟踪本次绘制引用的图片，避免切换资源或尺寸后继续刷新旧纹理。
+    image_keys: Vec<wr::ImageKey>,
 
     /// The current [`ScrollTreeNodeId`] for this [`DisplayListBuilder`]. This is
     /// necessary because some pieces of fragments as backgrounds with
@@ -292,6 +294,7 @@ impl DisplayListBuilder<'_> {
         let _span = profile_traits::trace_span!("DisplayListBuilder::build").entered();
         let mut builder = DisplayListBuilder {
             fragment_tree,
+            image_keys: Vec::new(),
             current_reference_frame_scroll_node_id: paint_info.root_reference_frame_id,
             webrender_display_list_builder: &mut webrender_display_list_builder,
             paint_info,
@@ -334,6 +337,9 @@ impl DisplayListBuilder<'_> {
 
         PaintTraversal::traverse(&stacking_context_tree.root_stacking_context, &mut builder);
         builder.paint_dom_inspector_highlight();
+        builder.image_resolver.image_cache.set_displayed_images(
+            &builder.image_keys, builder.image_resolver.animation_timeline_value,
+        );
 
         webrender_display_list_builder.end().1
     }
@@ -1071,6 +1077,7 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
         let common = self.common_properties(state, clip, &style);
 
         if let Some(image_key) = fragment.image_key {
+            self.image_keys.push(image_key);
             self.wr().push_image(
                 &common,
                 rect,
@@ -1977,6 +1984,7 @@ impl<'a> BuilderForBoxFragment<'a> {
                         continue;
                     };
 
+                    builder.image_keys.push(image_key);
                     if let Some(layer) = layer {
                         let needs_blending = layer.blend_mode != BackgroundBlendMode::Normal;
                         if needs_blending {
@@ -2227,6 +2235,7 @@ impl<'a> BuilderForBoxFragment<'a> {
                     return false;
                 };
 
+                builder.image_keys.push(key);
                 if builder.paint_timing_handler.check_if_paintable(
                     Box2D::from_size(size.cast_unit()),
                     state.accumulated_opacity,

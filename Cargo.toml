@@ -239,6 +239,7 @@ sha2 = "0.11"
 sha3 = "0.12"
 signal-hook-registry = "1.4.8"
 skrifa = "0.49.0"
+simplecss = "0.2.2"
 smallvec = { version = "1.15", features = ["serde", "union"] }
 speexdsp-resampler = "0.1.0"
 sponge-cursor = "0.1"

@@ -212,6 +212,13 @@ pub trait ImageCacheFactory: Sync + Send {
 /// An [`ImageCache`] manages fetching and decoding images for a single `Pipeline` for its
 /// `Document` and all of its associated `Worker`s.
 pub trait ImageCache: Sync + Send {
+    /// 用本次绘制实际引用的纹理更新 SVG 动画集合。
+    fn set_displayed_images(&self, keys: &[ImageKey], now: f64);
+
+    /// 按文档时间（秒）采样，返回是否需要继续刷新。
+    fn advance_svg_animations(&self, now: f64) -> bool;
+    fn has_svg_animations(&self) -> bool;
+
     fn memory_reports(&self, prefix: &str, ops: &mut MallocSizeOfOps) -> Vec<Report>;
 
     #[cfg(feature = "test-util")]

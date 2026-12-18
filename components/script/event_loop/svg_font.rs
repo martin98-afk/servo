@@ -52,7 +52,8 @@ impl SvgFontResolver {
     ) -> Option<fontdb::ID> {
         let font_descriptor = font_to_fontdescriptor(font);
 
-        for family in font.families() {
+        // 作者指定的字体都不可用时，仍需要一个起始字体才能继续逐字回退。
+        for family in font.families().iter().chain([&FontFamily::SansSerif]) {
             let family_descriptor = FontFamilyDescriptor::new(
                 fontfamily_to_singlefontfamily(family),
                 FontSearchScope::Any,

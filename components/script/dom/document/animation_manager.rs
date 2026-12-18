@@ -246,11 +246,18 @@ impl AnimationManager {
         if self.animating_images().write().clear_dirty() {
             self.root_nodes_with_newly_animating_images();
             self.maybe_schedule_image_animation_update(window, now);
+        } else if self.image_callback_timer_id.get().is_none() && window.image_cache().has_svg_animations() {
+            self.maybe_schedule_image_animation_update(window, now);
         }
     }
 
     pub(crate) fn update_active_image_animation_frames(&self, window: &Window, now: f64) {
+        self.image_callback_timer_id.set(None);
+        let svg_running = window.image_cache().advance_svg_animations(now);
         if self.animating_images.read().is_empty() {
+            if svg_running {
+                self.maybe_schedule_image_animation_update(window, now);
+            }
             return;
         }
 
@@ -304,7 +311,8 @@ impl AnimationManager {
                 script_thread.cancel_timer(current_timer_id);
             }
 
-            if let Some(duration) = self.duration_to_next_image_animation_frame(now) {
+            let svg_delay = window.image_cache().has_svg_animations().then_some(Duration::from_secs_f64(1.0 / 60.0));
+            if let Some(duration) = self.duration_to_next_image_animation_frame(now).into_iter().chain(svg_delay).min() {
                 let trusted_window = Trusted::new(window);
                 let timer_id = script_thread.schedule_timer(timers::TimerEventRequest {
                     callback: Box::new(move || {
