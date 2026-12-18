@@ -20,6 +20,7 @@ use net_traits::{
     ResourceTimingType,
 };
 use paint_api::{CrossProcessPaintApi, PaintMessage};
+use pixels::DefaultImageCodec;
 // For dummy Font Resolver
 use resvg::usvg::{Font, fontdb};
 use servo_base::id::{PipelineId, TEST_PIPELINE_ID, TEST_WEBVIEW_ID};
@@ -55,8 +56,9 @@ fn create_test_image_cache() -> (Arc<dyn ImageCache>, Receiver<PipelineId>) {
         }
     })));
     let dummy_resolver = Arc::new(DummyFontResolver);
+    let image_decoder = Arc::new(DefaultImageCodec::default());
 
-    let factory = ImageCacheFactoryImpl::new(ResourceBytes::from_vec(vec![]));
+    let factory = ImageCacheFactoryImpl::new(image_decoder, ResourceBytes::from_vec(vec![]));
     let cache = factory.create(
         TEST_WEBVIEW_ID,
         TEST_PIPELINE_ID,
@@ -968,4 +970,34 @@ fn test_metadata_parsing_retries_after_failure() {
         ),
     );
     assert_eq!(recv_metadata_messages(&receiver), vec![(13, 17)]);
+}
+
+/// 通过实际图片缓存检查 SVG 的样式计算、定时采样和纹理复用。
+fn load_svg_frame(bytes: &[u8]) -> (Arc<dyn ImageCache>, PendingImageId, pixels::RasterImage) {
+    let (cache, keys) = create_test_image_cache();
+    let url = ServoUrl::parse("https://example.org/animated.svg").unwrap();
+    let origin = mock_origin();
+    let ImageCacheResult::ReadyForRequest(id) = cache.get_cached_image_status(url.clone(), &origin, None) else { panic!("未创建图片请求") };
+    let request = create_request_id();
+    cache.notify_pending_response(id, FetchResponseMsg::ProcessResponse(request, Ok(create_test_metadata(Some(mime::IMAGE_SVG)))));
+    cache.notify_pending_response(id, FetchResponseMsg::ProcessResponseChunk(request, bytes.to_vec().into()));
+    cache.notify_pending_response(id, FetchResponseMsg::ProcessResponseEOF(request, Ok(()), create_timing()));
+    for _ in 0..500 {
+        handle_pending_key_requests(&cache, &keys);
+        if cache.get_image(url.clone(), origin.clone(), None).is_some() &&
+            let RasterizationResult::Image(frame) = cache.rasterize_vector_image(id, webrender_api::units::DeviceIntSize::new(20, 10), None) {
+            return (cache, id, frame);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("等待 SVG 栅格化超时")
+}
+
+#[test]
+fn test_svg_css_geometry_and_variables() {
+    let (_, _, frame) = load_svg_frame(br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10">
+        <style>:root { --paint: red } .cell { width: 10px; height: 10px; fill: var(--paint) }</style>
+        <rect class="cell"/></svg>"#);
+    assert_eq!(&frame.bytes[..4], &[255, 0, 0, 255]);
+    assert_eq!(&frame.bytes[60..64], &[0; 4]);
 }

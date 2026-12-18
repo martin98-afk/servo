@@ -3152,8 +3152,7 @@ fn prepare_pixels(
     }
 
     if let Some(pixel_format) = pixel_format {
-        pixels =
-            image_to_tex_image_data(pixel_format, format, data_type, pixels.into_owned()).into();
+        pixels = image_to_tex_image_data(pixel_format, format, data_type, pixels);
     }
 
     if y_axis_treatment == YAxisTreatment::Flipped {
@@ -3174,17 +3173,17 @@ fn prepare_pixels(
 
 /// Translates an image in rgba8 (red in the first byte) format to
 /// the format that was requested of TexImage.
-fn image_to_tex_image_data(
+fn image_to_tex_image_data<'a>(
     pixel_format: PixelFormat,
     format: TexFormat,
     data_type: TexDataType,
-    mut pixels: Vec<u8>,
-) -> Vec<u8> {
+    mut pixels: Cow<'a, [u8]>,
+) -> Cow<'a, [u8]> {
     // hint for vector allocation sizing.
     let pixel_count = pixels.len() / 4;
 
     match pixel_format {
-        PixelFormat::BGRA8 => pixels::rgba8_byte_swap_colors_inplace(&mut pixels),
+        PixelFormat::BGRA8 => pixels::rgba8_byte_swap_colors_inplace(pixels.to_mut()),
         PixelFormat::RGBA8 => {},
         _ => unimplemented!("unsupported pixel format ({:?})", pixel_format),
     }
@@ -3194,6 +3193,7 @@ fn image_to_tex_image_data(
         (TexFormat::RGBAInteger, TexDataType::UnsignedByte) => pixels,
         (TexFormat::RGB, TexDataType::UnsignedByte) |
         (TexFormat::RGBInteger, TexDataType::UnsignedByte) => {
+            let mut pixels = pixels.into_owned();
             for i in 0..pixel_count {
                 let rgb = {
                     let rgb = &pixels[i * 4..i * 4 + 3];
@@ -3202,27 +3202,30 @@ fn image_to_tex_image_data(
                 pixels[i * 3..i * 3 + 3].copy_from_slice(&rgb);
             }
             pixels.truncate(pixel_count * 3);
-            pixels
+            Cow::Owned(pixels)
         },
         (TexFormat::Alpha, TexDataType::UnsignedByte) => {
+            let mut pixels = pixels.into_owned();
             for i in 0..pixel_count {
                 let p = pixels[i * 4 + 3];
                 pixels[i] = p;
             }
             pixels.truncate(pixel_count);
-            pixels
+            Cow::Owned(pixels)
         },
         (TexFormat::Luminance, TexDataType::UnsignedByte) |
         (TexFormat::Red, TexDataType::UnsignedByte) |
         (TexFormat::RedInteger, TexDataType::UnsignedByte) => {
+            let mut pixels = pixels.into_owned();
             for i in 0..pixel_count {
                 let p = pixels[i * 4];
                 pixels[i] = p;
             }
             pixels.truncate(pixel_count);
-            pixels
+            Cow::Owned(pixels)
         },
         (TexFormat::LuminanceAlpha, TexDataType::UnsignedByte) => {
+            let mut pixels = pixels.into_owned();
             for i in 0..pixel_count {
                 let (lum, a) = {
                     let rgba = &pixels[i * 4..i * 4 + 4];
@@ -3232,10 +3235,11 @@ fn image_to_tex_image_data(
                 pixels[i * 2 + 1] = a;
             }
             pixels.truncate(pixel_count * 2);
-            pixels
+            Cow::Owned(pixels)
         },
         (TexFormat::RG, TexDataType::UnsignedByte) |
         (TexFormat::RGInteger, TexDataType::UnsignedByte) => {
+            let mut pixels = pixels.into_owned();
             for i in 0..pixel_count {
                 let (r, g) = {
                     let rgba = &pixels[i * 4..i * 4 + 4];
@@ -3245,9 +3249,10 @@ fn image_to_tex_image_data(
                 pixels[i * 2 + 1] = g;
             }
             pixels.truncate(pixel_count * 2);
-            pixels
+            Cow::Owned(pixels)
         },
         (TexFormat::RGBA, TexDataType::UnsignedShort4444) => {
+            let mut pixels = pixels.into_owned();
             for i in 0..pixel_count {
                 let p = {
                     let rgba = &pixels[i * 4..i * 4 + 4];
@@ -3259,9 +3264,10 @@ fn image_to_tex_image_data(
                 NativeEndian::write_u16(&mut pixels[i * 2..i * 2 + 2], p);
             }
             pixels.truncate(pixel_count * 2);
-            pixels
+            Cow::Owned(pixels)
         },
         (TexFormat::RGBA, TexDataType::UnsignedShort5551) => {
+            let mut pixels = pixels.into_owned();
             for i in 0..pixel_count {
                 let p = {
                     let rgba = &pixels[i * 4..i * 4 + 4];
@@ -3273,9 +3279,10 @@ fn image_to_tex_image_data(
                 NativeEndian::write_u16(&mut pixels[i * 2..i * 2 + 2], p);
             }
             pixels.truncate(pixel_count * 2);
-            pixels
+            Cow::Owned(pixels)
         },
         (TexFormat::RGB, TexDataType::UnsignedShort565) => {
+            let mut pixels = pixels.into_owned();
             for i in 0..pixel_count {
                 let p = {
                     let rgb = &pixels[i * 4..i * 4 + 3];
@@ -3286,6 +3293,26 @@ fn image_to_tex_image_data(
                 NativeEndian::write_u16(&mut pixels[i * 2..i * 2 + 2], p);
             }
             pixels.truncate(pixel_count * 2);
+            Cow::Owned(pixels)
+        },
+        // The packed `_REV` types hold the first component in the lowest bits.
+        (TexFormat::RGBA, TexDataType::UnsignedInt2101010Rev) => {
+            for rgba8 in pixels.to_mut().chunks_mut(4) {
+                let p = rescale_unorm8(rgba8[0], 10) |
+                    (rescale_unorm8(rgba8[1], 10) << 10) |
+                    (rescale_unorm8(rgba8[2], 10) << 20) |
+                    (rescale_unorm8(rgba8[3], 2) << 30);
+                NativeEndian::write_u32(rgba8, p);
+            }
+            pixels
+        },
+        (TexFormat::RGB, TexDataType::UnsignedInt10f11f11fRev) => {
+            for rgba8 in pixels.to_mut().chunks_mut(4) {
+                let p = unorm8_to_ufloat_bits(rgba8[0], 6) |
+                    (unorm8_to_ufloat_bits(rgba8[1], 6) << 11) |
+                    (unorm8_to_ufloat_bits(rgba8[2], 5) << 22);
+                NativeEndian::write_u32(rgba8, p);
+            }
             pixels
         },
         (TexFormat::RGBA, TexDataType::Float) => {
@@ -3304,7 +3331,7 @@ fn image_to_tex_image_data(
                     .write_f32::<NativeEndian>(unorm8_to_float(rgba8[3]))
                     .unwrap();
             }
-            rgbaf32
+            Cow::Owned(rgbaf32)
         },
 
         (TexFormat::RGB, TexDataType::Float) => {
@@ -3320,11 +3347,11 @@ fn image_to_tex_image_data(
                     .write_f32::<NativeEndian>(unorm8_to_float(rgba8[2]))
                     .unwrap();
             }
-            rgbf32
+            Cow::Owned(rgbf32)
         },
 
         (TexFormat::Alpha, TexDataType::Float) => {
-            for rgba8 in pixels.chunks_mut(4) {
+            for rgba8 in pixels.to_mut().chunks_mut(4) {
                 let p = unorm8_to_float(rgba8[3]);
                 NativeEndian::write_f32(rgba8, p);
             }
@@ -3332,7 +3359,7 @@ fn image_to_tex_image_data(
         },
 
         (TexFormat::Luminance, TexDataType::Float) | (TexFormat::Red, TexDataType::Float) => {
-            for rgba8 in pixels.chunks_mut(4) {
+            for rgba8 in pixels.to_mut().chunks_mut(4) {
                 let p = unorm8_to_float(rgba8[0]);
                 NativeEndian::write_f32(rgba8, p);
             }
@@ -3347,7 +3374,7 @@ fn image_to_tex_image_data(
                 data.write_f32::<NativeEndian>(unorm8_to_float(rgba8[3]))
                     .unwrap();
             }
-            data
+            Cow::Owned(data)
         },
 
         (TexFormat::RG, TexDataType::Float) => {
@@ -3358,7 +3385,7 @@ fn image_to_tex_image_data(
                 data.write_f32::<NativeEndian>(unorm8_to_float(rgba8[1]))
                     .expect("Writing to a Vec cannot fail");
             }
-            data
+            Cow::Owned(data)
         },
 
         (TexFormat::RGBA, TexDataType::HalfFloat) => {
@@ -3377,7 +3404,7 @@ fn image_to_tex_image_data(
                     .write_u16::<NativeEndian>(f16::from_f32(unorm8_to_float(rgba8[3])).to_bits())
                     .unwrap();
             }
-            rgbaf16
+            Cow::Owned(rgbaf16)
         },
 
         (TexFormat::RGB, TexDataType::HalfFloat) => {
@@ -3393,27 +3420,29 @@ fn image_to_tex_image_data(
                     .write_u16::<NativeEndian>(f16::from_f32(unorm8_to_float(rgba8[2])).to_bits())
                     .unwrap();
             }
-            rgbf16
+            Cow::Owned(rgbf16)
         },
         (TexFormat::Alpha, TexDataType::HalfFloat) => {
+            let mut pixels = pixels.into_owned();
             for i in 0..pixel_count {
                 let p = f16::from_f32(unorm8_to_float(pixels[i * 4 + 3])).to_bits();
                 NativeEndian::write_u16(&mut pixels[i * 2..i * 2 + 2], p);
             }
             pixels.truncate(pixel_count * 2);
-            pixels
+            Cow::Owned(pixels)
         },
         (TexFormat::Luminance, TexDataType::HalfFloat) |
         (TexFormat::Red, TexDataType::HalfFloat) => {
+            let mut pixels = pixels.into_owned();
             for i in 0..pixel_count {
                 let p = f16::from_f32(unorm8_to_float(pixels[i * 4])).to_bits();
                 NativeEndian::write_u16(&mut pixels[i * 2..i * 2 + 2], p);
             }
             pixels.truncate(pixel_count * 2);
-            pixels
+            Cow::Owned(pixels)
         },
         (TexFormat::LuminanceAlpha, TexDataType::HalfFloat) => {
-            for rgba8 in pixels.chunks_mut(4) {
+            for rgba8 in pixels.to_mut().chunks_mut(4) {
                 let lum = f16::from_f32(unorm8_to_float(rgba8[0])).to_bits();
                 let a = f16::from_f32(unorm8_to_float(rgba8[3])).to_bits();
                 NativeEndian::write_u16(&mut rgba8[0..2], lum);
@@ -3422,7 +3451,7 @@ fn image_to_tex_image_data(
             pixels
         },
         (TexFormat::RG, TexDataType::HalfFloat) => {
-            for rgba8 in pixels.chunks_mut(4) {
+            for rgba8 in pixels.to_mut().chunks_mut(4) {
                 let r = f16::from_f32(unorm8_to_float(rgba8[0])).to_bits();
                 let g = f16::from_f32(unorm8_to_float(rgba8[1])).to_bits();
                 NativeEndian::write_u16(&mut rgba8[0..2], r);
@@ -3441,6 +3470,20 @@ fn image_to_tex_image_data(
 /// Converts an 8-bit normalized value to a float in `0.0..=1.0`.
 fn unorm8_to_float(value: u8) -> f32 {
     value as f32 / u8::MAX as f32
+}
+
+/// Rescales an 8-bit normalized value to `bits` bits, rounded to nearest.
+fn rescale_unorm8(value: u8, bits: u32) -> u32 {
+    let max = u8::MAX as u32;
+    (value as u32 * ((1 << bits) - 1) + max / 2) / max
+}
+
+/// Encodes an 8-bit normalized value as an unsigned float with the half-float exponent and
+/// `mantissa_bits` mantissa bits, rounded to nearest.
+fn unorm8_to_ufloat_bits(value: u8, mantissa_bits: u32) -> u32 {
+    let half = f16::from_f32(unorm8_to_float(value)).to_bits() as u32;
+    let dropped_bits = f16::MANTISSA_DIGITS - 1 - mantissa_bits;
+    (half + (1 << (dropped_bits - 1))) >> dropped_bits
 }
 
 fn premultiply_inplace(format: TexFormat, data_type: TexDataType, pixels: &mut [u8]) {
@@ -3751,6 +3794,30 @@ mod tests {
     }
 
     #[test]
+    fn test_image_to_tex_image_data_packed_rev() {
+        let rgba8 = vec![255, 0, 128, 255];
+        let packed = |format, data_type| {
+            let bytes = image_to_tex_image_data(
+                PixelFormat::RGBA8,
+                format,
+                data_type,
+                rgba8.clone().into(),
+            );
+            NativeEndian::read_u32(&bytes)
+        };
+
+        assert_eq!(
+            packed(TexFormat::RGBA, TexDataType::UnsignedInt2101010Rev),
+            1023 | (514 << 20) | (3 << 30)
+        );
+        // 255 and 128 encode as 1.0 and 0.5: exponent 15 and 14, mantissa 0.
+        assert_eq!(
+            packed(TexFormat::RGB, TexDataType::UnsignedInt10f11f11fRev),
+            (15 << 6) | ((14 << 5) << 22)
+        );
+    }
+
+    #[test]
     fn test_sized_internal_formats_resolution() {
         let test_formats = [
             (TexFormat::R8, TexFormat::Red, TexDataType::UnsignedByte, 1),
@@ -3926,8 +3993,12 @@ mod tests {
         ];
         let white = || vec![u8::MAX; 4];
         for format in formats {
-            let float =
-                image_to_tex_image_data(PixelFormat::RGBA8, format, TexDataType::Float, white());
+            let float = image_to_tex_image_data(
+                PixelFormat::RGBA8,
+                format,
+                TexDataType::Float,
+                white().into(),
+            );
             assert!(
                 float
                     .chunks(4)
@@ -3938,7 +4009,7 @@ mod tests {
                 PixelFormat::RGBA8,
                 format,
                 TexDataType::HalfFloat,
-                white(),
+                white().into(),
             );
             assert!(
                 half.chunks(2)
