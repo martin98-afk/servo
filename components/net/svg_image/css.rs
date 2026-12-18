@@ -59,6 +59,12 @@ fn split(text: &str, delimiter: fn(&Token) -> bool) -> Vec<&str> {
     loop {
         let end = input.position();
         match input.next_including_whitespace() {
+            Ok(Token::Function(_) | Token::ParenthesisBlock | Token::SquareBracketBlock | Token::CurlyBracketBlock) => {
+                let _ = input.parse_nested_block::<_,_,()>(|inner| {
+                    while inner.next().is_ok() {}
+                    Ok(())
+                });
+            },
             Ok(token) if delimiter(token) => {
                 let value = input.slice(start..end).trim();
                 if !value.is_empty() { values.push(value); }
