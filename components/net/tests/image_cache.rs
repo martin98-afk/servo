@@ -977,15 +977,33 @@ fn load_svg_frame(bytes: &[u8]) -> (Arc<dyn ImageCache>, PendingImageId, pixels:
     let (cache, keys) = create_test_image_cache();
     let url = ServoUrl::parse("https://example.org/animated.svg").unwrap();
     let origin = mock_origin();
-    let ImageCacheResult::ReadyForRequest(id) = cache.get_cached_image_status(url.clone(), &origin, None) else { panic!("未创建图片请求") };
+    let ImageCacheResult::ReadyForRequest(id) =
+        cache.get_cached_image_status(url.clone(), &origin, None)
+    else {
+        panic!("未创建图片请求")
+    };
     let request = create_request_id();
-    cache.notify_pending_response(id, FetchResponseMsg::ProcessResponse(request, Ok(create_test_metadata(Some(mime::IMAGE_SVG)))));
-    cache.notify_pending_response(id, FetchResponseMsg::ProcessResponseChunk(request, bytes.to_vec().into()));
-    cache.notify_pending_response(id, FetchResponseMsg::ProcessResponseEOF(request, Ok(()), create_timing()));
+    cache.notify_pending_response(
+        id,
+        FetchResponseMsg::ProcessResponse(request, Ok(create_test_metadata(Some(mime::IMAGE_SVG)))),
+    );
+    cache.notify_pending_response(
+        id,
+        FetchResponseMsg::ProcessResponseChunk(request, bytes.to_vec().into()),
+    );
+    cache.notify_pending_response(
+        id,
+        FetchResponseMsg::ProcessResponseEOF(request, Ok(()), create_timing()),
+    );
     for _ in 0..500 {
         handle_pending_key_requests(&cache, &keys);
         if cache.get_image(url.clone(), origin.clone(), None).is_some() &&
-            let RasterizationResult::Image(frame) = cache.rasterize_vector_image(id, webrender_api::units::DeviceIntSize::new(20, 10), None) {
+            let RasterizationResult::Image(frame) = cache.rasterize_vector_image(
+                id,
+                webrender_api::units::DeviceIntSize::new(20, 10),
+                None,
+            )
+        {
             return (cache, id, frame);
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -1002,12 +1020,20 @@ fn test_svg_css_geometry_and_variables() {
     assert_eq!(&frame.bytes[60..64], &[0; 4]);
 }
 
-fn wait_for_svg_pixel(cache: &dyn ImageCache, id: PendingImageId, key: ImageKey, x: usize, expected: [u8;4]) {
-    let size = webrender_api::units::DeviceIntSize::new(20,10);
+fn wait_for_svg_pixel(
+    cache: &dyn ImageCache,
+    id: PendingImageId,
+    key: ImageKey,
+    x: usize,
+    expected: [u8; 4],
+) {
+    let size = webrender_api::units::DeviceIntSize::new(20, 10);
     for _ in 0..500 {
-        if let RasterizationResult::Image(frame) = cache.rasterize_vector_image(id,size,None) {
+        if let RasterizationResult::Image(frame) = cache.rasterize_vector_image(id, size, None) {
             assert_eq!(frame.id, Some(key));
-            if frame.bytes[x*4..x*4+4] == expected { return; }
+            if frame.bytes[x * 4..x * 4 + 4] == expected {
+                return;
+            }
         }
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -1022,31 +1048,37 @@ fn test_svg_css_animation_lifecycle() {
         @keyframes fade { from {opacity:0} to {opacity:1} }</style>
         <rect class="cell"/></svg>"#);
     let key = frame.id.unwrap();
-    assert_eq!(&frame.bytes[..4], &[0;4]);
-    cache.set_displayed_images(&[key],10.0);
+    assert_eq!(&frame.bytes[..4], &[0; 4]);
+    cache.set_displayed_images(&[key], 10.0);
     assert!(cache.advance_svg_animations(11.0));
-    wait_for_svg_pixel(&*cache,id,key,0,[128,0,0,128]);
-    cache.set_displayed_images(&[],11.0);
+    wait_for_svg_pixel(&*cache, id, key, 0, [128, 0, 0, 128]);
+    cache.set_displayed_images(&[], 11.0);
     assert!(!cache.has_svg_animations());
-    cache.set_displayed_images(&[key],11.5);
+    cache.set_displayed_images(&[key], 11.5);
     assert!(cache.advance_svg_animations(11.5));
-    wait_for_svg_pixel(&*cache,id,key,0,[255,0,0,255]);
+    wait_for_svg_pixel(&*cache, id, key, 0, [255, 0, 0, 255]);
     assert!(!cache.advance_svg_animations(12.0));
 }
 
 #[test]
 fn test_svg_smil_path_and_syncbase_loop() {
-    let (cache,id,frame) = load_svg_frame(br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10">
+    let (cache, id, frame) = load_svg_frame(
+        br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10">
       <path fill="red"><animate id="a" attributeName="d" begin="0s;b.end" dur="1s"
         values="M0 0H0V10H0Z;M0 0H20V10H0Z" keyTimes="0;1"/></path>
       <path fill="blue"><animate id="b" attributeName="d" begin="a.end" dur="1s"
-        values="M0 0H0V10H0Z;M0 0H20V10H0Z"/></path></svg>"#);
+        values="M0 0H0V10H0Z;M0 0H20V10H0Z"/></path></svg>"#,
+    );
     let key = frame.id.unwrap();
-    cache.set_displayed_images(&[key],0.0);
-    for (time,pixel) in [(0.5,[255,0,0,255]),(1.5,[0,0,255,255]),(2.5,[255,0,0,255])] {
+    cache.set_displayed_images(&[key], 0.0);
+    for (time, pixel) in [
+        (0.5, [255, 0, 0, 255]),
+        (1.5, [0, 0, 255, 255]),
+        (2.5, [255, 0, 0, 255]),
+    ] {
         assert!(cache.advance_svg_animations(time));
-        wait_for_svg_pixel(&*cache,id,key,9,pixel);
-        wait_for_svg_pixel(&*cache,id,key,10,[0;4]);
+        wait_for_svg_pixel(&*cache, id, key, 9, pixel);
+        wait_for_svg_pixel(&*cache, id, key, 10, [0; 4]);
     }
     cache.clear();
     assert!(!cache.has_svg_animations());
@@ -1059,9 +1091,19 @@ fn test_svg_css_transform_and_variable_color() {
         @keyframes move{0%{transform:translate(0px,0px);fill:var(--start)}50%,100%{transform:translate(10px,0px);fill:var(--end)}}
         .cell.moving{animation-name:move}</style><rect class="cell moving" width="10" height="10"/></svg>"#);
     let key = frame.id.unwrap();
-    assert_eq!(&frame.bytes[..4], &[255,0,0,255]);
-    cache.set_displayed_images(&[key],0.0);
+    assert_eq!(&frame.bytes[..4], &[255, 0, 0, 255]);
+    cache.set_displayed_images(&[key], 0.0);
     assert!(cache.advance_svg_animations(0.5));
-    wait_for_svg_pixel(&*cache,id,key,12,[128,0,128,255]);
-    wait_for_svg_pixel(&*cache,id,key,1,[0;4]);
+    wait_for_svg_pixel(&*cache, id, key, 12, [128, 0, 128, 255]);
+    wait_for_svg_pixel(&*cache, id, key, 1, [0; 4]);
+}
+
+#[test]
+fn test_svg_inline_custom_property_does_not_hide_following_declarations() {
+    let (_, _, frame) = load_svg_frame(
+        br##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10">
+        <rect width="20" height="10" style="--index:0;fill:#0366d6"/>
+    </svg>"##,
+    );
+    assert_eq!(&frame.bytes[..4], &[3, 102, 214, 255]);
 }

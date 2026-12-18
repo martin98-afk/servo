@@ -30,7 +30,7 @@ pub struct SvgFontResolver {
     /// Cache for Font to the font it resolved to. It keeps the fonts and not their IDs, because
     /// every SVG has a database of its own.
     font_cache: Mutex<FxHashMap<Font, FontDataAndIndex>>,
-    fallback_font_cache: Mutex<FxHashMap<char, Vec<FontDataAndIndex>>>,
+    fallback_font_cache: Mutex<FxHashMap<(char, u16, bool), Vec<FontDataAndIndex>>>,
     #[conditional_malloc_size_of]
     context: Arc<FontContext>,
 }
@@ -156,9 +156,9 @@ fn font_to_fontdescriptor(font: &Font) -> FontDescriptor {
     }
 }
 
-fn fallback_descriptor() -> FontDescriptor {
+fn fallback_descriptor(weight: u16) -> FontDescriptor {
     FontDescriptor {
-        weight: FontWeight::normal(),
+        weight: FontWeight::from_float(f32::from(weight)),
         width: ServoFontWidth::hundred(),
         style: ServoFontStyle::normal(),
         variant: FontVariantCaps::Normal,
@@ -201,10 +201,24 @@ impl FontResolver for SvgFontResolver {
         excluded: &[fontdb::ID],
         database: &mut Arc<fontdb::Database>,
     ) -> Option<fontdb::ID> {
+        // 回退必须保留首选字体的粗细，不能跨粗细复用同一字形。
+        let primary = excluded.first().and_then(|id| database.face(*id));
+        let weight = primary.map_or(400, |face| face.weight.0);
+        #[cfg(target_os = "macos")]
+        let sans = primary.is_some_and(|face| {
+            face.monospaced ||
+                face.families.iter().any(|(name, _)| {
+                    matches!(name.as_str(), "Helvetica" | "Helvetica Neue" | "Arial") ||
+                        name.contains("Sans")
+                })
+        });
+        #[cfg(not(target_os = "macos"))]
+        let sans = false;
+        let cache_key = (character, weight, sans);
         {
             let font_cache = self.fallback_font_cache.lock().unwrap();
             if let Some(font_id) = font_cache
-                .get(&character)
+                .get(&cache_key)
                 .into_iter()
                 .flatten()
                 .filter_map(|data_and_index| get_or_load_font(data_and_index, database))
@@ -214,9 +228,11 @@ impl FontResolver for SvgFontResolver {
             }
         }
         let fallback_options =
-            FallbackFontSelectionOptions::new(character, None, Language::UNKNOWN);
-
-        for family in fallback_font_families(fallback_options) {
+            FallbackFontSelectionOptions::new(character, None, Language::UNKNOWN)
+                .with_sans_serif(sans);
+        let families = fallback_font_families(fallback_options);
+        let fallback_descriptor = fallback_descriptor(weight);
+        for family in families {
             let family = FontFamilyDescriptor::new(
                 SingleFontFamily::FamilyName(FamilyName {
                     name: family.into(),
@@ -224,7 +240,6 @@ impl FontResolver for SvgFontResolver {
                 }),
                 FontSearchScope::Any,
             );
-            let fallback_descriptor = fallback_descriptor();
 
             let font_templates = self
                 .context
@@ -253,7 +268,7 @@ impl FontResolver for SvgFontResolver {
                 self.fallback_font_cache
                     .lock()
                     .unwrap()
-                    .entry(character)
+                    .entry(cache_key)
                     .or_default()
                     .push(data_and_index.clone());
                 return Some(id);

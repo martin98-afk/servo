@@ -85,6 +85,8 @@ pub(crate) struct AnimationManager {
     /// The [`TimerId`] of the currently scheduled animated image update callback.
     #[no_trace]
     image_callback_timer_id: Cell<Option<TimerId>>,
+    /// 新出现的 SVG 可能需要早于已有位图定时器更新。
+    has_svg_timer: Cell<bool>,
 }
 
 impl AnimationManager {
@@ -98,6 +100,7 @@ impl AnimationManager {
             pending_events: Default::default(),
             timeline_value_at_last_dirty: Cell::new(0.0),
             image_callback_timer_id: Default::default(),
+            has_svg_timer: Default::default(),
         }
     }
 
@@ -246,13 +249,14 @@ impl AnimationManager {
         if self.animating_images().write().clear_dirty() {
             self.root_nodes_with_newly_animating_images();
             self.maybe_schedule_image_animation_update(window, now);
-        } else if self.image_callback_timer_id.get().is_none() && window.image_cache().has_svg_animations() {
+        } else if self.has_svg_timer.get() != window.image_cache().has_svg_animations() {
             self.maybe_schedule_image_animation_update(window, now);
         }
     }
 
     pub(crate) fn update_active_image_animation_frames(&self, window: &Window, now: f64) {
         self.image_callback_timer_id.set(None);
+        self.has_svg_timer.set(false);
         let svg_running = window.image_cache().advance_svg_animations(now);
         if self.animating_images.read().is_empty() {
             if svg_running {
@@ -311,8 +315,18 @@ impl AnimationManager {
                 script_thread.cancel_timer(current_timer_id);
             }
 
-            let svg_delay = window.image_cache().has_svg_animations().then_some(Duration::from_secs_f64(1.0 / 60.0));
-            if let Some(duration) = self.duration_to_next_image_animation_frame(now).into_iter().chain(svg_delay).min() {
+            self.has_svg_timer
+                .set(window.image_cache().has_svg_animations());
+            let svg_delay = self
+                .has_svg_timer
+                .get()
+                .then_some(Duration::from_secs_f64(1.0 / 60.0));
+            if let Some(duration) = self
+                .duration_to_next_image_animation_frame(now)
+                .into_iter()
+                .chain(svg_delay)
+                .min()
+            {
                 let trusted_window = Trusted::new(window);
                 let timer_id = script_thread.schedule_timer(timers::TimerEventRequest {
                     callback: Box::new(move || {

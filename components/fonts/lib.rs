@@ -49,6 +49,7 @@ pub struct FallbackFontSelectionOptions {
     pub(crate) character: char,
     pub(crate) presentation_preference: EmojiPresentationPreference,
     pub(crate) language: Language,
+    pub(crate) prefer_sans_serif: bool,
 }
 
 impl Default for FallbackFontSelectionOptions {
@@ -57,6 +58,7 @@ impl Default for FallbackFontSelectionOptions {
             character: ' ',
             presentation_preference: EmojiPresentationPreference::None,
             language: Language::UNKNOWN,
+            prefer_sans_serif: false,
         }
     }
 }
@@ -91,7 +93,14 @@ impl FallbackFontSelectionOptions {
             character,
             presentation_preference,
             language,
+            prefer_sans_serif: false,
         }
+    }
+
+    /// 无衬线字体缺少字形时，优先选择相同风格的后备字体。
+    pub fn with_sans_serif(mut self, prefer: bool) -> Self {
+        self.prefer_sans_serif = prefer;
+        self
     }
 }
 

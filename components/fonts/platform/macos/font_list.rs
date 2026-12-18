@@ -272,6 +272,9 @@ pub fn fallback_font_families(options: FallbackFontSelectionOptions) -> Vec<&'st
                 options.language != language!("ja") =>
             {
                 // TODO: Need to differentiate between traditional and simplified Han here!
+                if options.prefer_sans_serif {
+                    families.push("PingFang SC");
+                }
                 families.push("Songti SC");
                 if options.character as u32 > 0x10000 {
                     // macOS installations with MS Office may have these -ExtB fonts

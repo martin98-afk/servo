@@ -1240,6 +1240,19 @@ impl FontGroup {
             return font_or_synthesized_small_caps(fallback.clone());
         }
 
+        #[cfg(target_os = "macos")]
+        let options = options
+            .clone()
+            .with_sans_serif(self.families.iter().any(|family| {
+                matches!(
+                    family.family_descriptor.family,
+                    SingleFontFamily::Generic(
+                        GenericFontFamily::SansSerif |
+                            GenericFontFamily::SystemUi |
+                            GenericFontFamily::Monospace
+                    )
+                )
+            }));
         if let Some(font) = self.find_fallback_using_system_font_list(
             font_context,
             options.clone(),

@@ -338,7 +338,8 @@ impl DisplayListBuilder<'_> {
         PaintTraversal::traverse(&stacking_context_tree.root_stacking_context, &mut builder);
         builder.paint_dom_inspector_highlight();
         builder.image_resolver.image_cache.set_displayed_images(
-            &builder.image_keys, builder.image_resolver.animation_timeline_value,
+            &builder.image_keys,
+            builder.image_resolver.animation_timeline_value,
         );
 
         webrender_display_list_builder.end().1

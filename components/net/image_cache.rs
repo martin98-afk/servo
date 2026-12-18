@@ -119,9 +119,14 @@ fn decode_bytes_sync(
     let image = if is_svg_document {
         let program = SvgProgram::compile(bytes);
         let initial = program.as_ref().map(|program| program.sample(0.0));
-        let parsed = initial.as_ref().and_then(|xml| usvg::Tree::from_str(xml, &usvg_options).ok());
-        let animation = program.filter(|p| parsed.is_some() && p.end_time() > 0.0).map(Arc::new);
-        parsed.or_else(|| parse_svg_document_in_memory(bytes, usvg_options).ok())
+        let parsed = initial
+            .as_ref()
+            .and_then(|xml| usvg::Tree::from_str(xml, &usvg_options).ok());
+        let animation = program
+            .filter(|p| parsed.is_some() && p.end_time() > 0.0)
+            .map(Arc::new);
+        parsed
+            .or_else(|| parse_svg_document_in_memory(bytes, usvg_options).ok())
             .map(|svg_tree| {
                 RasterOrVectorImage::Vector(VectorImageData {
                     svg_tree: Arc::new(svg_tree),
@@ -927,13 +932,24 @@ pub struct ImageCacheImpl {
 impl ImageCache for ImageCacheImpl {
     fn set_displayed_images(&self, keys: &[WebRenderImageKey], now: f64) {
         let mut store = self.store.lock();
-        let ImageCacheStore { active_svg, vector_images, rasterized_vector_images, .. } = &mut *store;
+        let ImageCacheStore {
+            active_svg,
+            vector_images,
+            rasterized_vector_images,
+            ..
+        } = &mut *store;
         active_svg.clear();
-        if rasterized_vector_images.is_empty() { return; }
+        if rasterized_vector_images.is_empty() {
+            return;
+        }
         let keys: FxHashSet<_> = keys.iter().copied().collect();
         for (&(id, size), task) in rasterized_vector_images.iter() {
-            if !task.finished && let Some(key) = task.result.as_ref().and_then(|frame| frame.id) &&
-                keys.contains(&key) && let Some(image) = vector_images.get_mut(&id) && image.animation.is_some() {
+            if !task.finished &&
+                let Some(key) = task.result.as_ref().and_then(|frame| frame.id) &&
+                keys.contains(&key) &&
+                let Some(image) = vector_images.get_mut(&id) &&
+                image.animation.is_some()
+            {
                 image.start_time.get_or_insert(now);
                 active_svg.push((id, size));
             }
@@ -946,16 +962,35 @@ impl ImageCache for ImageCacheImpl {
 
     fn advance_svg_animations(&self, now: f64) -> bool {
         let mut guard = self.store.lock();
-        let ImageCacheStore { active_svg, vector_images, rasterized_vector_images, .. } = &mut *guard;
+        let ImageCacheStore {
+            active_svg,
+            vector_images,
+            rasterized_vector_images,
+            ..
+        } = &mut *guard;
         active_svg.retain(|key| {
-            let Some(task) = rasterized_vector_images.get_mut(key) else { return false };
-            if task.finished { return false; }
+            let Some(task) = rasterized_vector_images.get_mut(key) else {
+                return false;
+            };
+            if task.finished {
+                return false;
+            }
             // 每张纹理最多允许一帧在途，慢帧完成后直接按当前时间采样。
-            if task.sampling { return true; }
-            let Some(vector) = vector_images.get(&key.0) else { return false };
-            let Some(program) = vector.animation.clone() else { return false };
-            let Some(mut frame) = task.result.clone() else { return false };
-            let Some(texture) = frame.id else { return false };
+            if task.sampling {
+                return true;
+            }
+            let Some(vector) = vector_images.get(&key.0) else {
+                return false;
+            };
+            let Some(program) = vector.animation.clone() else {
+                return false;
+            };
+            let Some(mut frame) = task.result.clone() else {
+                return false;
+            };
+            let Some(texture) = frame.id else {
+                return false;
+            };
             let elapsed = (now - vector.start_time.unwrap_or(now)).max(0.0);
             let options = self.usvg_options.clone();
             let store = self.store.clone();
@@ -965,7 +1000,8 @@ impl ImageCache for ImageCacheImpl {
                 SUPPRESS_ABORT_IN_PANIC_HOOK.set(true);
                 let rendered = std::panic::catch_unwind(AssertUnwindSafe(|| {
                     let tree = usvg::Tree::from_str(&program.sample(elapsed), &options).ok()?;
-                    let mut pixmap = tiny_skia::Pixmap::new(frame.metadata.width, frame.metadata.height)?;
+                    let mut pixmap =
+                        tiny_skia::Pixmap::new(frame.metadata.width, frame.metadata.height)?;
                     let transform = tiny_skia::Transform::from_scale(
                         pixmap.width() as f32 / tree.size().width(),
                         pixmap.height() as f32 / tree.size().height(),
@@ -975,8 +1011,12 @@ impl ImageCache for ImageCacheImpl {
                 }));
                 SUPPRESS_ABORT_IN_PANIC_HOOK.set(false);
                 let mut store = store.lock();
-                let Some(task) = store.rasterized_vector_images.get_mut(&key) else { return };
-                if task.result.as_ref().and_then(|frame| frame.id) != Some(texture) { return; }
+                let Some(task) = store.rasterized_vector_images.get_mut(&key) else {
+                    return;
+                };
+                if task.result.as_ref().and_then(|frame| frame.id) != Some(texture) {
+                    return;
+                }
                 task.sampling = false;
                 task.finished = elapsed >= program.end_time();
                 let Ok(Some(bytes)) = rendered else {
@@ -984,11 +1024,15 @@ impl ImageCache for ImageCacheImpl {
                     warn!("SVG 动画采样失败，保留上一帧");
                     return;
                 };
-                if *frame.bytes == bytes { return; }
+                if *frame.bytes == bytes {
+                    return;
+                }
                 frame.bytes = Arc::new(bytes);
                 let (desc, data, _) = frame.webrender_image_descriptor_and_data_for_frame(0);
                 task.result = Some(frame);
-                store.paint_api.update_image(texture, desc, SerializableImageData::Raw(data), None);
+                store
+                    .paint_api
+                    .update_image(texture, desc, SerializableImageData::Raw(data), None);
             });
             true
         });
@@ -1394,8 +1438,10 @@ impl ImageCache for ImageCacheImpl {
                     // grown enough since the last attempt.
                     let current_len = pending_load.bytes.as_slice().len();
                     if pending_load.metadata.is_none() {
-                        let threshold =
-                            pending_load.metadata_attempt_len.saturating_mul(2).max(1024);
+                        let threshold = pending_load
+                            .metadata_attempt_len
+                            .saturating_mul(2)
+                            .max(1024);
                         if current_len >= threshold {
                             pending_load.metadata_attempt_len = current_len;
                             pending_load.try_parse_metadata();
@@ -1620,10 +1666,7 @@ impl ImageCacheImpl {
                 .cloned()
                 .collect::<Vec<_>>();
             for (id, requested_size) in keys_to_remove {
-                if let Some(task) = store
-                    .rasterized_vector_images
-                    .remove(&(id, requested_size))
-                {
+                if let Some(task) = store.rasterized_vector_images.remove(&(id, requested_size)) {
                     if let Some(image) = task.result {
                         if keep_fallback && image.id.is_some() {
                             store.store_svg_fallback(svg_id, image);
