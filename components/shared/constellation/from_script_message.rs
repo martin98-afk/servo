@@ -813,6 +813,9 @@ pub enum ScriptToConstellationMessage {
     /// A new load has been requested, with an option to replace the current entry once loaded
     /// instead of adding a new entry.
     LoadUrl(LoadData, NavigationHistoryBehavior, TargetSnapshotParams),
+    /// Navigate a browsing context identified by its id. Used by cross-origin `Location`
+    /// setters such as `window.top.location = url` from an iframe.
+    NavigateBrowsingContext(BrowsingContextId, LoadData, NavigationHistoryBehavior),
     /// Abort loading after sending a LoadUrl message.
     AbortLoadUrl,
     /// Post a message to the currently active window of a given browsing context.

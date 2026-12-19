@@ -1870,6 +1870,17 @@ where
                     target_snapshot_params,
                 );
             },
+            ScriptToConstellationMessage::NavigateBrowsingContext(
+                browsing_context_id,
+                load_data,
+                history_handling,
+            ) => {
+                self.handle_navigate_browsing_context(
+                    browsing_context_id,
+                    load_data,
+                    history_handling,
+                );
+            }
             ScriptToConstellationMessage::AbortLoadUrl => {
                 self.handle_abort_load_url_msg(webview_id, source_pipeline_id);
             },
@@ -4484,6 +4495,35 @@ where
                 );
             }
         }
+    }
+
+    /// Navigate a browsing context by id. Used by cross-origin `Location` setters
+    /// such as `window.top.location = url` from an iframe, where the target window
+    /// lives in another script thread and cannot be navigated directly.
+    #[servo_tracing::instrument(skip_all)]
+    fn handle_navigate_browsing_context(
+        &mut self,
+        browsing_context_id: BrowsingContextId,
+        load_data: LoadData,
+        history_handling: NavigationHistoryBehavior,
+    ) {
+        let Some(browsing_context) = self.browsing_contexts.get(&browsing_context_id) else {
+            return warn!(
+                "{browsing_context_id:?}: NavigateBrowsingContext for unknown browsing context"
+            );
+        };
+        let pipeline_id = browsing_context.pipeline_id;
+        let Some(pipeline) = self.pipelines.get(&pipeline_id) else {
+            return warn!("{pipeline_id:?}: NavigateBrowsingContext for unknown pipeline");
+        };
+        let webview_id = pipeline.webview_id;
+        self.schedule_navigation(
+            webview_id,
+            pipeline_id,
+            load_data,
+            history_handling,
+            TargetSnapshotParams::default(),
+        );
     }
 
     /// Schedule a navigation(via load_url).

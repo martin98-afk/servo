@@ -7,7 +7,9 @@ use js::context::JSContext;
 use net_traits::request::Referrer;
 use script_bindings::dom::MutNullableDom;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
-use servo_constellation_traits::{LoadData, LoadOrigin, NavigationHistoryBehavior};
+use servo_constellation_traits::{
+    LoadData, LoadOrigin, NavigationHistoryBehavior, ScriptToConstellationMessage,
+};
 use servo_url::ServoUrl;
 
 use crate::dom::bindings::codegen::Bindings::LocationBinding::LocationMethods;
@@ -481,21 +483,50 @@ impl LocationMethods<crate::DomTypeHolder> for Location {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-location-href>
     fn SetHref(&self, cx: &mut JSContext, value: USVString) -> ErrorResult {
-        let window = self.window.same_origin_window()?;
-
-        // Step 1. If this's relevant Document is null, then return.
-        if self.has_document() {
-            // Note: no call to self.check_same_origin_domain()
-            // Step 2: Let url be the result of encoding-parsing a URL given the given value, relative to the entry settings object.
-            let url = match self.entry_settings_object().encoding_parse_a_url(&value.0) {
-                Ok(url) => url,
-                // Step 3: If url is failure, then throw a "SyntaxError" DOMException.
-                Err(e) => return Err(Error::Syntax(Some(format!("Couldn't parse URL: {}", e)))),
-            };
-            // Step 4: Location-object navigate this to url.
-            self.navigate_a_location(cx, window, url, NavigationHistoryBehavior::Auto);
+        match &self.window {
+            LocationWindow::SameOrigin(window) => {
+                // Step 1. If this's relevant Document is null, then return.
+                if self.has_document() {
+                    // Note: no call to self.check_same_origin_domain()
+                    // Step 2: Let url be the result of encoding-parsing a URL given the given value, relative to the entry settings object.
+                    let url = match self.entry_settings_object().encoding_parse_a_url(&value.0) {
+                        Ok(url) => url,
+                        // Step 3: If url is failure, then throw a "SyntaxError" DOMException.
+                        Err(e) => {
+                            return Err(Error::Syntax(Some(format!("Couldn't parse URL: {}", e))));
+                        },
+                    };
+                    // Step 4: Location-object navigate this to url.
+                    self.navigate_a_location(cx, window, url, NavigationHistoryBehavior::Auto);
+                }
+                Ok(())
+            },
+            LocationWindow::DissimilarOrigin(window) => {
+                // `href` is `[CrossOriginWritable]`. The target window lives in another
+                // script thread, so ask the constellation to navigate its browsing context.
+                let url = match self.entry_settings_object().encoding_parse_a_url(&value.0) {
+                    Ok(url) => url,
+                    Err(e) => {
+                        return Err(Error::Syntax(Some(format!("Couldn't parse URL: {}", e))));
+                    },
+                };
+                let browsing_context_id = window.window_proxy().browsing_context_id();
+                let incumbent_global =
+                    GlobalScope::incumbent().expect("no incumbent global object");
+                let incumbent_window = incumbent_global.as_window();
+                let load_data =
+                    incumbent_window.load_data_for_document(url, incumbent_global.pipeline_id());
+                let _ = window
+                    .upcast::<GlobalScope>()
+                    .script_to_constellation_chan()
+                    .send(ScriptToConstellationMessage::NavigateBrowsingContext(
+                        browsing_context_id,
+                        load_data,
+                        NavigationHistoryBehavior::Auto,
+                    ));
+                Ok(())
+            },
         }
-        Ok(())
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-location-pathname>
