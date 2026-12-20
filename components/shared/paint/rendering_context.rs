@@ -101,7 +101,7 @@ pub trait RenderingContext {
 struct SurfmanRenderingContext {
     gleam_gl: Rc<dyn Gl>,
     glow_gl: Arc<glow::Context>,
-    device: RefCell<Device>,
+    device: Rc<RefCell<Device>>,
     context: RefCell<Context>,
     refresh_driver: Option<Rc<dyn RefreshDriver>>,
 }
@@ -120,12 +120,19 @@ impl SurfmanRenderingContext {
         adapter: &Adapter,
         refresh_driver: Option<Rc<dyn RefreshDriver>>,
     ) -> Result<Self, Error> {
-        let device = connection.create_device(adapter)?;
+        let device = Rc::new(RefCell::new(connection.create_device(adapter)?));
+        Self::with_device(device, refresh_driver)
+    }
 
-        let flags = ContextAttributeFlags::ALPHA |
-            ContextAttributeFlags::DEPTH |
-            ContextAttributeFlags::STENCIL;
-        let gl_api = connection.gl_api();
+    fn with_device(
+        shared_device: Rc<RefCell<Device>>,
+        refresh_driver: Option<Rc<dyn RefreshDriver>>,
+    ) -> Result<Self, Error> {
+        let device = shared_device.borrow();
+        let flags = ContextAttributeFlags::ALPHA
+            | ContextAttributeFlags::DEPTH
+            | ContextAttributeFlags::STENCIL;
+        let gl_api = device.gl_api();
         let version = match &gl_api {
             GLApi::GLES => surfman::GLVersion { major: 3, minor: 0 },
             GLApi::GL => surfman::GLVersion { major: 3, minor: 2 },
@@ -165,10 +172,11 @@ impl SurfmanRenderingContext {
             })
         };
 
+        drop(device);
         Ok(SurfmanRenderingContext {
             gleam_gl,
             glow_gl: Arc::new(glow_gl),
-            device: RefCell::new(device),
+            device: shared_device,
             context: RefCell::new(context),
             refresh_driver,
         })
@@ -288,6 +296,24 @@ impl SurfmanRenderingContext {
     }
 }
 
+/// 同一线程的离屏设备。只保留设备，不持有首个视图、GL 上下文或交换链。
+#[derive(Clone)]
+pub struct SoftwareRenderingDevice(Rc<RefCell<Device>>);
+
+impl SoftwareRenderingDevice {
+    /// 每个视图独立创建 GL 上下文和表面，不共享纹理或绘制状态。
+    pub fn create_context(
+        &self,
+        size: PhysicalSize<u32>,
+    ) -> Result<SoftwareRenderingContext, Error> {
+        if size.width == 0 || size.height == 0 {
+            return Err(Error::Failed);
+        }
+        let info = SurfmanRenderingContext::with_device(self.0.clone(), None)?;
+        SoftwareRenderingContext::with_rendering_info(size, info)
+    }
+}
+
 /// A software rendering context that uses a software OpenGL implementation to render
 /// Servo. This will generally have bad performance, but can be used in situations where
 /// it is more convenient to have consistent, but slower display output.
@@ -337,7 +363,18 @@ impl SoftwareRenderingContext {
         };
         let surfman_rendering_info =
             SurfmanRenderingContext::new(&connection, &adapter, refresh_driver)?;
+        Self::with_rendering_info(size, surfman_rendering_info)
+    }
 
+    /// 获取可复用的设备句柄，生命周期独立于当前视图。
+    pub fn rendering_device(&self) -> SoftwareRenderingDevice {
+        SoftwareRenderingDevice(self.surfman_rendering_info.device.clone())
+    }
+
+    fn with_rendering_info(
+        size: PhysicalSize<u32>,
+        surfman_rendering_info: SurfmanRenderingContext,
+    ) -> Result<Self, Error> {
         let surfman_size = Size2D::new(size.width as i32, size.height as i32);
         let surface =
             surfman_rendering_info.create_surface(SurfaceType::Generic { size: surfman_size })?;
@@ -1003,7 +1040,7 @@ mod test {
     use surfman::{Connection, ContextAttributeFlags, ContextAttributes, Error, GLApi, GLVersion};
 
     use super::Framebuffer;
-    use crate::rendering_context::SoftwareRenderingContext;
+    use crate::rendering_context::{RenderingContext, SoftwareRenderingContext};
 
     #[test]
     #[expect(unsafe_code)]
@@ -1048,6 +1085,29 @@ mod test {
 
         device.destroy_context(&mut context)?;
 
+        Ok(())
+    }
+
+    #[test]
+    fn shared_device_outlives_first_surface() -> Result<(), Error> {
+        let first = SoftwareRenderingContext::new(PhysicalSize::new(16, 16))?;
+        let device = first.rendering_device();
+        assert!(device.create_context(PhysicalSize::new(0, 8)).is_err());
+        let second = device.create_context(PhysicalSize::new(8, 8))?;
+        assert!(std::rc::Rc::ptr_eq(&device.0, &second.rendering_device().0));
+        second.resize(PhysicalSize::new(12, 12));
+        assert_eq!(first.size(), PhysicalSize::new(16, 16));
+        drop(first);
+        second.make_current()?;
+        second.prepare_for_rendering();
+        let gl = second.gleam_gl_api();
+        gl.clear_color(1.0, 0.0, 0.0, 1.0);
+        gl.clear(gl::COLOR_BUFFER_BIT);
+        let rect = Box2D::from_origin_and_size(Point2D::zero(), Size2D::new(12, 12));
+        let image = second.read_to_image(rect).expect("读取第二个视图的画面");
+        assert!(image.pixels().all(|p| *p == Rgba([255, 0, 0, 255])));
+        drop(second);
+        device.create_context(PhysicalSize::new(1, 1))?;
         Ok(())
     }
 
