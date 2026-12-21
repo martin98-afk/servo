@@ -325,7 +325,68 @@ pub struct SoftwareRenderingContext {
     swap_chain: SwapChain<Device>,
 }
 
+/// A native surface exported for a compositor in another process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SharedSurface {
+    #[cfg(windows)]
+    Dxgi { handle: usize },
+    #[cfg(all(unix, not(target_os = "macos")))]
+    EglImage { image: usize },
+}
+
 impl SoftwareRenderingContext {
+    /// 交换绘制缓冲并导出前缓冲的 IOSurface。调用方须在消费者完成读取后
+    /// 才能再次交换缓冲。持有原生引用只保证对象存活，不会阻止交换链复用。
+    #[cfg(target_os = "macos")]
+    pub fn present_iosurface(&self) -> Result<surfman::cgl::surface::NativeSurface, Error> {
+        use surfman::chains::SwapChainAPI;
+
+        let device = &mut self.surfman_rendering_info.device.borrow_mut();
+        let context = &mut self.surfman_rendering_info.context.borrow_mut();
+        self.surfman_rendering_info.gleam_gl.finish();
+        self.swap_chain
+            .swap_buffers(device, context, PreserveBuffer::No)?;
+        let surface = self.swap_chain.take_pending_surface().ok_or(Error::Failed)?;
+        let native = device.native_surface(&surface);
+        self.swap_chain.recycle_surface(surface);
+        Ok(native)
+    }
+
+    /// Swap the rendered surface and expose its platform-native cross-process identity.
+    /// The returned surface remains owned by the swap chain and must be consumed before the
+    /// next presentation or resize.
+    #[cfg(windows)]
+    pub fn present_shared_surface(&self) -> Result<SharedSurface, Error> {
+        use surfman::chains::SwapChainAPI;
+
+        let device = &mut self.surfman_rendering_info.device.borrow_mut();
+        let context = &mut self.surfman_rendering_info.context.borrow_mut();
+        self.surfman_rendering_info.gleam_gl.finish();
+        self.swap_chain
+            .swap_buffers(device, context, PreserveBuffer::No)?;
+        let surface = self.swap_chain.take_pending_surface().ok_or(Error::Failed)?;
+        let handle = device.shared_handle(&surface).ok_or(Error::Failed)?;
+        self.swap_chain.recycle_surface(surface);
+        Ok(SharedSurface::Dxgi { handle })
+    }
+
+    /// Swap the rendered surface and expose its EGLImage identity. The host exports the image to
+    /// dma-buf while the EGL context is current, so no CPU readback is needed.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub fn present_shared_surface(&self) -> Result<SharedSurface, Error> {
+        use surfman::chains::SwapChainAPI;
+
+        let device = &mut self.surfman_rendering_info.device.borrow_mut();
+        let context = &mut self.surfman_rendering_info.context.borrow_mut();
+        self.surfman_rendering_info.gleam_gl.finish();
+        self.swap_chain
+            .swap_buffers(device, context, PreserveBuffer::No)?;
+        let surface = self.swap_chain.take_pending_surface().ok_or(Error::Failed)?;
+        let image = device.egl_image_id(&surface).ok_or(Error::Failed)?;
+        self.swap_chain.recycle_surface(surface);
+        Ok(SharedSurface::EglImage { image })
+    }
+
     pub fn new(size: PhysicalSize<u32>) -> Result<Self, Error> {
         Self::new_offscreen(size, None, false)
     }
