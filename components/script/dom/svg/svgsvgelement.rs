@@ -111,7 +111,10 @@ impl SVGSVGElement {
 
         let xml_source: String = xml_source.into();
         let base64_encoded_source = base64::engine::general_purpose::STANDARD.encode(xml_source);
-        let data_url = format!("data:image/svg+xml;base64,{base64_encoded_source}");
+        // Keep each inline `<svg>` on its own image-cache entry. Identical markup serializes to
+        // the same data URL, so invalidating one element would evict the shared entry and
+        // delete the rasterized image still displayed by other elements.
+        let data_url = format!("data:image/svg+xml;base64,{base64_encoded_source}#{}", self.uuid);
         match ServoUrl::parse(&data_url) {
             Ok(url) => *self.cached_serialized_data_url.borrow_mut() = Some(Ok(url)),
             Err(error) => error!("Unable to parse serialized SVG data url: {error}"),
