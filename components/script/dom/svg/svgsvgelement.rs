@@ -102,6 +102,7 @@ impl SVGSVGElement {
         }
 
         self.inline_computed_svg_styles(cx, &cloned_node);
+        self.inline_svg_viewport_size(cx, &cloned_node);
         self.process_use_elements(cx, &cloned_node);
 
         let Ok(xml_source) = cloned_node.xml_serialize(TraversalScope::IncludeNode) else {
@@ -228,6 +229,46 @@ impl SVGSVGElement {
             }
             style_attr.push_str(&declarations);
             cloned_element.set_attribute(cx, &local_name!("style"), AttrValue::String(style_attr));
+        }
+    }
+
+    /// Give the serialized root `<svg>` the CSS viewport size when the element has
+    /// neither a `viewBox` nor explicit `width`/`height` attributes. The standalone SVG
+    /// image carries no stylesheet, so the rasterizer would otherwise fall back to its
+    /// default 100x100 viewport, resolve `<use>` percentage sizes against it and derive
+    /// the intrinsic size from the content bounding box. A CSS-sized icon would then be
+    /// laid out at that unrelated size/offset and clipped away by its own box.
+    fn inline_svg_viewport_size(&self, cx: &mut JSContext, cloned_root: &Node) {
+        use style::properties::{LonghandId, PropertyDeclarationId};
+
+        let element = self.upcast::<Element>();
+        if element.has_attribute(&local_name!("viewBox")) {
+            return;
+        }
+        let Some(cloned_root) = cloned_root.downcast::<Element>() else {
+            return;
+        };
+        let Some(style) = element.style_without_reflow() else {
+            return;
+        };
+        for (local_name, longhand) in [
+            (local_name!("width"), LonghandId::Width),
+            (local_name!("height"), LonghandId::Height),
+        ] {
+            if element.has_attribute(&local_name) {
+                continue;
+            }
+            let value = style.computed_value_to_string(PropertyDeclarationId::Longhand(longhand));
+            let Some(number) = value.strip_suffix("px") else {
+                continue;
+            };
+            if !number
+                .parse::<f32>()
+                .is_ok_and(|number| number.is_finite() && number >= 0.0)
+            {
+                continue;
+            }
+            cloned_root.set_attribute(cx, &local_name, AttrValue::String(value));
         }
     }
 
