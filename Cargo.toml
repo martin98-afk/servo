@@ -12,7 +12,7 @@ members = [
     "tests/unit/*",
 ]
 default-members = ["ports/servoshell"]
-exclude = [".cargo", "support/crown"]
+exclude = [".cargo", "support/crown", "third_party/xml5ever"]
 
 [workspace.package]
 version = "0.9.0"
@@ -472,6 +472,9 @@ lto = "thin"
 codegen-units = 1
 
 [patch.crates-io]
+# 上游 xml5ever 0.40.0 属性转义漏了 `<`（XML AttValue 不允许字面 `<`），
+# 内联 SVG 光栅化序列化出的 XML 会非法，整张 SVG 不绘制。
+xml5ever = { path = "third_party/xml5ever" }
 # If you need to temporarily test Servo with a local fork of some upstream
 # crate, add that here. Use the form:
 #
