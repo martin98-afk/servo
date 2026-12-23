@@ -82,7 +82,7 @@ use crate::dom::bindings::inheritance::{
 use crate::dom::bindings::root::{
     Dom, DomRoot, DomSlice, LayoutDom, MutNullableDom, ToLayout, UnrootedDom,
 };
-use crate::dom::bindings::str::{DOMString, USVString};
+use crate::dom::bindings::str::{BorrowedDOMString, DOMString, USVString};
 use crate::dom::characterdata::CharacterData;
 use crate::dom::comparator::{DomPositionContainment, compare_dom_positions};
 use crate::dom::context::{BindContext, IsShadowTree, MoveContext, UnbindContext};
@@ -474,8 +474,9 @@ impl Node {
             }
         };
 
-        for node in root.traverse_preorder(ShadowIncluding::No) {
-            cleanup_node(cx, &node);
+        rooted_vec!(let nodes <- root.traverse_preorder(ShadowIncluding::No));
+        for node in nodes.iter() {
+            cleanup_node(cx, node);
 
             // Make sure that we don't accidentally initialize the rare data for this node
             // by setting it to None
@@ -1716,7 +1717,7 @@ impl Node {
     pub(crate) fn query_selector(
         &self,
         no_gc: &NoGC,
-        selectors: DOMString,
+        selectors: BorrowedDOMString<'_>,
     ) -> Fallible<Option<DomRoot<Element>>> {
         // > The querySelector(selectors) method steps are to return the first result of running scope-match
         // > a selectors string selectors against this, if the result is not an empty list; otherwise null.
@@ -1733,7 +1734,7 @@ impl Node {
         let first_matching_element = with_layout_state(|| {
             let layout_node: LayoutDom<'_, _> = unsafe { traced_node.to_layout() };
             ServoDangerousStyleNode::from(layout_node)
-                .scope_match_a_selectors_string::<QueryFirst>(document_url, &selectors.str())
+                .scope_match_a_selectors_string::<QueryFirst>(document_url, selectors.as_str(no_gc))
         })?;
 
         Ok(first_matching_element.map(ServoDangerousStyleElement::rooted))
@@ -1745,7 +1746,7 @@ impl Node {
     pub(crate) fn query_selector_all(
         &self,
         cx: &mut JSContext,
-        selectors: DOMString,
+        selectors: BorrowedDOMString<'_>,
     ) -> Fallible<DomRoot<NodeList>> {
         // > The querySelectorAll(selectors) method steps are to return the static result of running scope-match
         // > a selectors string selectors against this.
@@ -1759,8 +1760,10 @@ impl Node {
         let unrooted_node = UnrootedDom::from_ref(self, cx.no_gc());
         let matching_elements = with_layout_state(|| {
             let layout_node: LayoutDom<'_, _> = unsafe { unrooted_node.to_layout() };
-            ServoDangerousStyleNode::from(layout_node)
-                .scope_match_a_selectors_string::<QueryAll>(document_url, &selectors.str())
+            ServoDangerousStyleNode::from(layout_node).scope_match_a_selectors_string::<QueryAll>(
+                document_url,
+                selectors.as_str(cx.no_gc()),
+            )
         })?;
         let iter = matching_elements
             .into_iter()
@@ -2650,7 +2653,8 @@ impl Node {
         // of node’s shadow-including inclusive descendants, in shadow-including
         // tree order:
         if &*old_doc != document {
-            for descendant in node.traverse_preorder(ShadowIncluding::Yes) {
+            rooted_vec!(let nodes <- node.traverse_preorder(ShadowIncluding::Yes));
+            for descendant in nodes.iter() {
                 // Step 3.1. Set inclusiveDescendant’s node document to document.
                 descendant.set_owner_doc(document);
                 if descendant.is::<SVGSVGElement>() {
@@ -2722,7 +2726,7 @@ impl Node {
                 }
 
                 // Step 3.4. Run the adopting steps with inclusiveDescendant and oldDocument.
-                vtable_for(&descendant).adopting_steps(cx, &old_doc);
+                vtable_for(descendant).adopting_steps(cx, &old_doc);
             }
 
             // It's possible that in the process of adopting this node a Range has moved from the
@@ -3068,7 +3072,8 @@ impl Node {
 
             // Step 7.7. For each shadow-including inclusive descendant inclusiveDescendant of node,
             // in shadow-including tree order:
-            for descendant in kid.traverse_preorder(ShadowIncluding::Yes) {
+            rooted_vec!(let descendants <- kid.traverse_preorder(ShadowIncluding::Yes));
+            for descendant in descendants.iter() {
                 // Step 7.7.1. Run the insertion steps with inclusiveDescendant.
                 // This is done in `parent.add_child()`.
 
@@ -4803,6 +4808,7 @@ impl VirtualMethods for Node {
         }
 
         if event.type_() == atom!("keydown") &&
+            event.IsTrusted() &&
             let Some(event) = event.downcast::<KeyboardEvent>()
         {
             self.owner_document()

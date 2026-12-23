@@ -99,7 +99,9 @@ use crate::dom::bindings::codegen::Bindings::EventHandlerBinding::EventHandlerNo
 use crate::dom::bindings::codegen::Bindings::FunctionBinding::Function;
 use crate::dom::bindings::codegen::Bindings::HTMLTemplateElementBinding::HTMLTemplateElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::{GetRootNodeOptions, NodeMethods};
-use crate::dom::bindings::codegen::Bindings::SanitizerBinding::SetHTMLOptions;
+use crate::dom::bindings::codegen::Bindings::SanitizerBinding::{
+    SetHTMLOptions, SetHTMLUnsafeOptions,
+};
 use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::{
     ShadowRootMethods, ShadowRootMode, SlotAssignmentMode,
 };
@@ -124,7 +126,7 @@ use crate::dom::bindings::inheritance::{
 use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
 use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom, ToLayout};
-use crate::dom::bindings::str::DOMString;
+use crate::dom::bindings::str::{BorrowedDOMString, DOMString};
 use crate::dom::bindings::weakref::WeakRef;
 use crate::dom::csp::{CspReporting, InlineCheckType, SourcePosition};
 use crate::dom::customelementregistry::{
@@ -195,13 +197,12 @@ use crate::dom::node::{
 use crate::dom::nodelist::NodeList;
 use crate::dom::range::Range;
 use crate::dom::raredata::ElementRareData;
-use crate::dom::sanitizer::Sanitizer;
+use crate::dom::sanitizer::{Sanitizer, SanitizerMember};
 use crate::dom::servoparser::ServoParser;
 use crate::dom::shadowroot::shadowroot::{IsUserAgentWidget, ShadowRoot};
 use crate::dom::svg::svgaelement::SVGAElement;
 use crate::dom::svg::svgelement::SVGElement;
 use crate::dom::text::Text;
-use crate::dom::trustedtypes::trustedhtml::TrustedHTML;
 use crate::dom::trustedtypes::trustedtypepolicyfactory::TrustedTypePolicyFactory;
 use crate::dom::validation::Validatable;
 use crate::dom::validitystate::ValidationFlags;
@@ -2984,6 +2985,7 @@ impl Element {
     pub(crate) fn parse_fragment(
         &self,
         markup: DOMString,
+        options: &SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions,
         cx: &mut JSContext,
     ) -> Fallible<DomRoot<DocumentFragment>> {
         // Steps 1-2.
@@ -3003,6 +3005,29 @@ impl Element {
         for child in new_children {
             fragment.upcast::<Node>().AppendChild(cx, &child).unwrap();
         }
+
+        // Ad-hoc workaround for applying the sanitizer config and run scripts option.
+        // FIXME: Implement the new spec for fragment parsing
+        if let Some(sanitizer) = Sanitizer::get_sanitizer_instance_from_options(
+            cx,
+            &self.owner_window(),
+            options,
+            false,
+        )? {
+            sanitizer.sanitize(cx, fragment.upcast(), false)?;
+        }
+        if options.run_scripts() {
+            for node in fragment
+                .upcast::<Node>()
+                .traverse_preorder(ShadowIncluding::No)
+            {
+                if let Some(script) = node.downcast::<HTMLScriptElement>() {
+                    script.set_already_started(false);
+                    script.set_parser_inserted(false);
+                }
+            }
+        }
+
         // Step 5.
         Ok(fragment)
     }
@@ -4073,15 +4098,19 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         html: TrustedHTMLOrString,
         options: SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions,
     ) -> ErrorResult {
-        // Step 1. Let compliantHTML be the result of invoking the
-        // Get Trusted Type compliant string algorithm with TrustedHTML,
-        // this's relevant global object, html, "Element setHTMLUnsafe", and "script".
-        let compliant_html = TrustedHTML::get_trusted_type_compliant_string(
-            cx,
-            &self.owner_global(),
-            html,
-            "Element setHTMLUnsafe",
-        )?;
+        // Step 1. Let (compliantHTML, compliantOptions) be the result of invoking the get trusted
+        // type compliant input algorithm with this's relevant global object, html, options, and
+        // "Element setHTMLUnsafe".
+        let (compliant_html, compliant_options) =
+            TrustedTypePolicyFactory::get_trusted_type_compliant_input(
+                cx,
+                &self.owner_global(),
+                html,
+                options,
+                "Element setHTMLUnsafe",
+                None,
+                None,
+            )?;
         // Step 2. Let target be this's template contents if this is a template element; otherwise this.
         let target = if let Some(template) = self.downcast::<HTMLTemplateElement>() {
             DomRoot::upcast(template.Content(cx))
@@ -4090,7 +4119,14 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         };
 
         // Step 3. Set and filter HTML given target, this, compliantHTML, options, and false.
-        Sanitizer::set_and_filter_html(cx, &target, self, compliant_html, &options, false)?;
+        Sanitizer::set_and_filter_html(
+            cx,
+            &target,
+            self,
+            compliant_html,
+            &compliant_options,
+            false,
+        )?;
 
         Ok(())
     }
@@ -4153,15 +4189,21 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         cx: &mut JSContext,
         value: TrustedHTMLOrNullIsEmptyString,
     ) -> ErrorResult {
-        // Step 1: Let compliantString be the result of invoking the
-        // Get Trusted Type compliant string algorithm with TrustedHTML,
-        // this's relevant global object, the given value, "Element innerHTML", and "script".
-        let value = TrustedHTML::get_trusted_type_compliant_string(
-            cx,
-            &self.owner_global(),
-            value.convert(),
-            "Element innerHTML",
-        )?;
+        // Step 1: Let (compliantString, compliantOptions) be the result of invoking the get trusted
+        // type compliant input algorithm with this's relevant global object, the given value, a new
+        // SetHTMLUnsafeOptions dictionary, "Element innerHTML", this's node document's type, and false.
+        let (compliant_string, compliant_options) =
+            TrustedTypePolicyFactory::get_trusted_type_compliant_input(
+                cx,
+                &self.owner_global(),
+                value.convert(),
+                SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions::SetHTMLUnsafeOptions(
+                    SetHTMLUnsafeOptions::empty(),
+                ),
+                "Element innerHTML",
+                Some(self.owner_document().document_type()),
+                Some(false),
+            )?;
         // https://github.com/w3c/DOM-Parsing/issues/1
         let target = if let Some(template) = self.downcast::<HTMLTemplateElement>() {
             // Step 4: If context is a template element, then set context to
@@ -4175,18 +4217,18 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         // Fast path for when the value is small, doesn't contain any markup and doesn't require
         // extra work to set innerHTML.
         if !self.node.has_weird_parser_insertion_mode() &&
-            value.len_utf8_or_latin1() < 100 &&
-            !value
+            compliant_string.len_utf8_or_latin1() < 100 &&
+            !compliant_string
                 .as_bytes(cx.no_gc())
                 .iter()
                 .any(|c| matches!(*c, b'&' | b'\0' | b'<' | b'\r'))
         {
-            return Node::SetTextContent(&target, cx, Some(value));
+            return Node::SetTextContent(&target, cx, Some(compliant_string));
         }
 
         // Step 3: Let fragment be the result of invoking the fragment parsing algorithm steps
         // with context and compliantString.
-        let frag = self.parse_fragment(value, cx)?;
+        let frag = self.parse_fragment(compliant_string, &compliant_options, cx)?;
 
         // Step 5: Replace all with fragment within context.
         Node::replace_all(cx, Some(frag.upcast()), &target);
@@ -4213,15 +4255,21 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         cx: &mut JSContext,
         value: TrustedHTMLOrNullIsEmptyString,
     ) -> ErrorResult {
-        // Step 1: Let compliantString be the result of invoking the
-        // Get Trusted Type compliant string algorithm with TrustedHTML,
-        // this's relevant global object, the given value, "Element outerHTML", and "script".
-        let value = TrustedHTML::get_trusted_type_compliant_string(
-            cx,
-            &self.owner_global(),
-            value.convert(),
-            "Element outerHTML",
-        )?;
+        // Step 1: Let (compliantString, compliantOptions) be the result of invoking the get trusted
+        // type compliant input algorithm with this's relevant global object, the given value, a new
+        // SetHTMLUnsafeOptions dictionary, "Element outerHTML", this's node document's type, and false.
+        let (compliant_string, compliant_options) =
+            TrustedTypePolicyFactory::get_trusted_type_compliant_input(
+                cx,
+                &self.owner_global(),
+                value.convert(),
+                SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions::SetHTMLUnsafeOptions(
+                    SetHTMLUnsafeOptions::empty(),
+                ),
+                "Element outerHTML",
+                Some(self.owner_document().document_type()),
+                Some(false),
+            )?;
         let context_document = self.owner_document();
         let context_node = self.upcast::<Node>();
         // Step 2: Let parent be this's parent.
@@ -4261,7 +4309,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
         // Step 6: Let fragment be the result of invoking the
         // fragment parsing algorithm steps given parent and compliantString.
-        let frag = parent.parse_fragment(value, cx)?;
+        let frag = parent.parse_fragment(compliant_string, &compliant_options, cx)?;
         // Step 7: Replace this with fragment within this's parent.
         context_parent.ReplaceChild(cx, frag.upcast(), context_node)?;
         Ok(())
@@ -4330,7 +4378,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     fn QuerySelector(
         &self,
         cx: &mut JSContext,
-        selectors: DOMString,
+        selectors: BorrowedDOMString<'_>,
     ) -> Fallible<Option<DomRoot<Element>>> {
         let root = self.upcast::<Node>();
         root.query_selector(cx.no_gc(), selectors)
@@ -4340,7 +4388,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     fn QuerySelectorAll(
         &self,
         cx: &mut JSContext,
-        selectors: DOMString,
+        selectors: BorrowedDOMString<'_>,
     ) -> Fallible<DomRoot<NodeList>> {
         let root = self.upcast::<Node>();
         root.query_selector_all(cx, selectors)
@@ -4368,10 +4416,11 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
     /// <https://dom.spec.whatwg.org/#dom-element-matches>
     #[cfg_attr(crown, allow(crown::unrooted_must_root))]
-    fn Matches(&self, selectors: DOMString) -> Fallible<bool> {
+    fn Matches(&self, no_gc: &NoGC, selectors: BorrowedDOMString<'_>) -> Fallible<bool> {
         let document = self.owner_document();
         let url = document.url();
-        let Some(selectors) = parse_a_selector(&selectors.str(), &UrlExtraData(url.get_arc()))
+        let Some(selectors) =
+            parse_a_selector(selectors.as_str(no_gc), &UrlExtraData(url.get_arc()))
         else {
             return Err(Error::Syntax(
                 format!("'{selectors}' is not a valid selector").into(),
@@ -4393,16 +4442,25 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     }
 
     /// <https://dom.spec.whatwg.org/#dom-element-webkitmatchesselector>
-    fn WebkitMatchesSelector(&self, selectors: DOMString) -> Fallible<bool> {
-        self.Matches(selectors)
+    fn WebkitMatchesSelector(
+        &self,
+        cx: &mut JSContext,
+        selectors: BorrowedDOMString<'_>,
+    ) -> Fallible<bool> {
+        self.Matches(cx, selectors)
     }
 
     /// <https://dom.spec.whatwg.org/#dom-element-closest>
     #[cfg_attr(crown, allow(crown::unrooted_must_root))]
-    fn Closest(&self, selectors: DOMString) -> Fallible<Option<DomRoot<Element>>> {
+    fn Closest(
+        &self,
+        cx: &mut JSContext,
+        selectors: BorrowedDOMString<'_>,
+    ) -> Fallible<Option<DomRoot<Element>>> {
         let document = self.owner_document();
         let url = document.url();
-        let Some(selectors) = parse_a_selector(&selectors.str(), &UrlExtraData(url.get_arc()))
+        let Some(selectors) =
+            parse_a_selector(selectors.as_str(cx.no_gc()), &UrlExtraData(url.get_arc()))
         else {
             return Err(Error::Syntax(Some("Invalid selector".into())));
         };
@@ -4456,15 +4514,22 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         position: DOMString,
         text: TrustedHTMLOrString,
     ) -> ErrorResult {
-        // Step 1: Let compliantString be the result of invoking the
-        // Get Trusted Type compliant string algorithm with TrustedHTML,
-        // this's relevant global object, string, "Element insertAdjacentHTML", and "script".
-        let text = TrustedHTML::get_trusted_type_compliant_string(
-            cx,
-            &self.owner_global(),
-            text,
-            "Element insertAdjacentHTML",
-        )?;
+        // Step 1: Let (compliantString, compliantOptions) be the result of invoking the get trusted
+        // type compliant input algorithm with this's relevant global object, string, a new
+        // SetHTMLUnsafeOptions dictionary, "Element insertAdjacentHTML", this's node document's type,
+        // and false.
+        let (compliant_html, compliant_options) =
+            TrustedTypePolicyFactory::get_trusted_type_compliant_input(
+                cx,
+                &self.owner_global(),
+                text,
+                SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions::SetHTMLUnsafeOptions(
+                    SetHTMLUnsafeOptions::empty(),
+                ),
+                "Element insertAdjacentHTML",
+                Some(self.owner_document().document_type()),
+                Some(false),
+            )?;
         let position = position.parse::<AdjacentPosition>()?;
 
         // Step 2: Let context be null.
@@ -4506,7 +4571,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
         // Step 5: Let fragment be the result of invoking the
         // fragment parsing algorithm steps with context and compliantString.
-        let fragment = context.parse_fragment(text, cx)?;
+        let fragment = context.parse_fragment(compliant_html, &compliant_options, cx)?;
 
         // Step 6.
         self.insert_adjacent(cx, position, fragment.upcast())

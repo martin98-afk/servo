@@ -26,8 +26,7 @@ use data_url::mime::Mime;
 use devtools_traits::ScriptToDevtoolsControlMsg;
 use dom_struct::dom_struct;
 use embedder_traits::{
-    AllowOrDeny, AnimationState, CustomHandlersAutomationMode, EmbedderMsg, Image, LoadStatus,
-    Theme,
+    AllowOrDeny, AnimationState, CustomHandlersAutomationMode, EmbedderMsg, Image, Theme,
 };
 use encoding_rs::{Encoding, UTF_8};
 use html5ever::{LocalName, QualName, local_name, ns};
@@ -120,13 +119,16 @@ use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::NodeFilterBinding::NodeFilter;
 use crate::dom::bindings::codegen::Bindings::PerformanceBinding::PerformanceMethods;
 use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::PermissionName;
-use crate::dom::bindings::codegen::Bindings::SanitizerBinding::SetHTMLOptions;
+use crate::dom::bindings::codegen::Bindings::SanitizerBinding::{
+    SetHTMLOptions, SetHTMLUnsafeOptions,
+};
 use crate::dom::bindings::codegen::Bindings::WindowBinding::{ScrollBehavior, WindowMethods};
 use crate::dom::bindings::codegen::Bindings::XPathEvaluatorBinding::XPathEvaluatorMethods;
 use crate::dom::bindings::codegen::Bindings::XPathNSResolverBinding::XPathNSResolver;
 use crate::dom::bindings::codegen::UnionTypes::{
     BooleanOrImportNodeOptions, NodeOrString, ParseHTMLUnsafeOptionsOrTrustedHTMLParserOptions,
-    StringOrElementCreationOptions, TrustedHTMLOrString,
+    SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions, StringOrElementCreationOptions,
+    TrustedHTMLOrString,
 };
 use crate::dom::bindings::domname::{
     self, is_valid_attribute_local_name, is_valid_element_local_name, namespace_from_domstring,
@@ -139,7 +141,7 @@ use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{
     Dom, DomRoot, LayoutDom, MutNullableDom, ToLayout, ToLayoutOptional, UnrootedDom,
 };
-use crate::dom::bindings::str::{DOMString, USVString};
+use crate::dom::bindings::str::{BorrowedDOMString, DOMString, USVString};
 use crate::dom::bindings::trace::{HashMapTracedValues, NoTrace};
 use crate::dom::bindings::weakref::DOMTracker;
 use crate::dom::bindings::xmlname::matches_name_production;
@@ -222,6 +224,7 @@ use crate::dom::textevent::TextEvent;
 use crate::dom::touchevent::TouchEvent as DomTouchEvent;
 use crate::dom::touchlist::TouchList;
 use crate::dom::trustedtypes::trustedhtml::TrustedHTML;
+use crate::dom::trustedtypes::trustedtypepolicyfactory::TrustedTypePolicyFactory;
 use crate::dom::types::{HTMLCanvasElement, VisibilityStateEntry};
 use crate::dom::uievent::UIEvent;
 use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollingBox};
@@ -1494,7 +1497,7 @@ impl Document {
 
     pub(crate) fn register_form_id_listener<T: ?Sized + FormControl>(
         &self,
-        id: DOMString,
+        id: &str,
         listener: &T,
     ) {
         let mut map = self.form_id_listener_map.borrow_mut();
@@ -1505,7 +1508,7 @@ impl Document {
 
     pub(crate) fn unregister_form_id_listener<T: ?Sized + FormControl>(
         &self,
-        id: DOMString,
+        id: &str,
         listener: &T,
     ) {
         let mut map = self.form_id_listener_map.borrow_mut();
@@ -1642,16 +1645,6 @@ impl Document {
             .map(|element| DomRoot::from_ref(&**element))
     }
 
-    pub(crate) fn notify_embedder_of_load_completion(&self) {
-        if self.window().is_top_level() && !self.loader().aborted() {
-            self.send_to_embedder(EmbedderMsg::NotifyLoadStatusChanged(
-                self.webview_id(),
-                LoadStatus::Complete,
-            ));
-            self.maybe_fetch_fallback_favicon();
-        }
-    }
-
     /// Set the `readyState` of this [`Document`] to `loading` for the purposes of the
     /// "initialize a document object" part of the specification.
     ///
@@ -1671,10 +1664,6 @@ impl Document {
 
         if self.window.is_top_level() {
             let webview_id = self.webview_id();
-            self.send_to_embedder(EmbedderMsg::NotifyLoadStatusChanged(
-                webview_id,
-                LoadStatus::Started,
-            ));
             self.send_to_embedder(EmbedderMsg::Status(webview_id, None));
             self.send_to_embedder(EmbedderMsg::SetFavicon(webview_id, None));
         }
@@ -1703,10 +1692,6 @@ impl Document {
         match state {
             DocumentReadyState::Loading => {},
             DocumentReadyState::Complete => {
-                // This isn't part of the specification, but it's useful to have it here to
-                // avoid code duplication.
-                self.notify_embedder_of_load_completion();
-
                 // Step 3.2: If readinessValue is "complete", and document's load timing info's
                 // DOM complete time is 0, then set document's load timing info's DOM complete
                 // time to now.
@@ -3256,6 +3241,10 @@ impl Document {
                 aborted,
                 initial_about_blank: self.is_initial_about_blank.get(),
             });
+
+        if !aborted {
+            self.maybe_fetch_fallback_favicon();
+        }
     }
 
     pub(crate) fn set_current_parser(&self, script: Option<&ServoParser>, reason: SetParserReason) {
@@ -5982,15 +5971,33 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         s: TrustedHTMLOrString,
         options: ParseHTMLUnsafeOptionsOrTrustedHTMLParserOptions,
     ) -> Fallible<DomRoot<Self>> {
-        // Step 1. Let compliantHTML be the result of invoking the
-        // Get Trusted Type compliant string algorithm with TrustedHTML, the current global object,
-        // html, "Document parseHTMLUnsafe", and "script".
-        let compliant_html = TrustedHTML::get_trusted_type_compliant_string(
-            cx,
-            window.as_global_scope(),
-            s,
-            "Document parseHTMLUnsafe",
-        )?;
+        // Step 1. Let (compliantHTML, compliantOptions) be the result of invoking the get trusted
+        // type compliant input algorithm with the current global object, html, options, and
+        // "Document parseHTMLUnsafe".
+        let (compliant_html, compliant_options) =
+            TrustedTypePolicyFactory::get_trusted_type_compliant_input(
+                cx,
+                window.as_global_scope(),
+                s,
+                match options {
+                    ParseHTMLUnsafeOptionsOrTrustedHTMLParserOptions::ParseHTMLUnsafeOptions(
+                        options,
+                    ) => SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions::SetHTMLUnsafeOptions(
+                        SetHTMLUnsafeOptions {
+                            sanitizer: options.sanitizer,
+                            runScripts: false,
+                        },
+                    ),
+                    ParseHTMLUnsafeOptionsOrTrustedHTMLParserOptions::TrustedHTMLParserOptions(
+                        options,
+                    ) => SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions::TrustedHTMLParserOptions(
+                        options,
+                    ),
+                },
+                "Document parseHTMLUnsafe",
+                None,
+                None,
+            )?;
 
         let url = window.get_url();
         let doc = window.Document();
@@ -6031,7 +6038,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         // Step 5. Let sanitizer be the result of calling get a sanitizer instance from options with
         // options and false.
         let sanitizer =
-            Sanitizer::get_sanitizer_instance_from_options(cx, window, &options, false)?;
+            Sanitizer::get_sanitizer_instance_from_options(cx, window, &compliant_options, false)?;
 
         // Step 6. Call sanitize on document with sanitizer and false.
         if let Some(sanitizer) = sanitizer {
@@ -7062,7 +7069,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
     fn QuerySelector(
         &self,
         cx: &mut JSContext,
-        selectors: DOMString,
+        selectors: BorrowedDOMString<'_>,
     ) -> Fallible<Option<DomRoot<Element>>> {
         self.upcast::<Node>().query_selector(cx.no_gc(), selectors)
     }
@@ -7071,7 +7078,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
     fn QuerySelectorAll(
         &self,
         cx: &mut JSContext,
-        selectors: DOMString,
+        selectors: BorrowedDOMString<'_>,
     ) -> Fallible<DomRoot<NodeList>> {
         self.upcast::<Node>().query_selector_all(cx, selectors)
     }
