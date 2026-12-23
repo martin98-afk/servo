@@ -68,6 +68,7 @@ const SELECT_BOX_STYLE: &str = "
     display: flex;
     align-items: center;
     gap: 4px;
+    pointer-events: none;
 ";
 
 const TEXT_CONTAINER_STYLE: &str = "flex: 1;";
@@ -1023,7 +1024,8 @@ impl VirtualMethods for HTMLSelectElement {
     fn handle_event(&self, cx: &mut js::context::JSContext, event: &Event) {
         self.super_type().unwrap().handle_event(cx, event);
         if let Some(event) = event.downcast::<FocusEvent>() &&
-            *event.upcast::<Event>().type_() != *"blur"
+            *event.upcast::<Event>().type_() != *"blur" &&
+            !self.upcast::<Element>().state().contains(ElementState::OPEN)
         {
             self.owner_document()
                 .embedder_controls()

@@ -998,6 +998,25 @@ impl Node {
             }
         }
     }
+    /// Drop cached serializations for every inline `<svg>` root below this node.
+    ///
+    /// `serialize_and_cache_subtree` inlines computed styles (visibility, color,
+    /// paint and typographic properties) into the serialized SVG image. Changing
+    /// an ancestor's style/class/hidden (for example revealing a hidden panel or
+    /// switching theme) changes those inherited computed values for descendant
+    /// SVG roots, but the changed node is outside the SVG subtree, so the upward
+    /// lookup in `invalidate_svg_serialization_caches` never reaches them. Walk
+    /// descendants (including shadow trees) and drop their caches too.
+    pub(crate) fn invalidate_descendant_svg_serialization_caches(&self, no_gc: &NoGC) {
+        if !self.owner_doc_unrooted(no_gc).has_svg_root() {
+            return;
+        }
+        for node in self.traverse_preorder(ShadowIncluding::Yes) {
+            if let Some(svg) = node.downcast::<SVGSVGElement>() {
+                svg.invalidate_cached_serialized_subtree(no_gc);
+            }
+        }
+    }
 
     /// The maximum version number of this node's descendants, including itself
     pub(crate) fn inclusive_descendants_version(&self) -> u64 {

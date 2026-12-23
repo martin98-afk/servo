@@ -2339,6 +2339,8 @@ impl Element {
         }
         self.upcast::<Node>()
             .invalidate_svg_serialization_caches(cx.no_gc());
+        self.upcast::<Node>()
+            .invalidate_descendant_svg_serialization_caches(cx.no_gc());
     }
 
     /// <https://dom.spec.whatwg.org/#concept-element-attributes-change>

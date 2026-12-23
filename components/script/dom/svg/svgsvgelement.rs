@@ -232,19 +232,22 @@ impl SVGSVGElement {
         }
     }
 
-    /// Give the serialized root `<svg>` the CSS viewport size when the element has
-    /// neither a `viewBox` nor explicit `width`/`height` attributes. The standalone SVG
-    /// image carries no stylesheet, so the rasterizer would otherwise fall back to its
-    /// default 100x100 viewport, resolve `<use>` percentage sizes against it and derive
-    /// the intrinsic size from the content bounding box. A CSS-sized icon would then be
-    /// laid out at that unrelated size/offset and clipped away by its own box.
+    /// Give the serialized root `<svg>` the CSS layout viewport size when the
+    /// computed width/height resolve to an absolute pixel value.
+    ///
+    /// Inline SVG is rasterized from this serialized subtree alone, and the
+    /// rasterizer sizes the standalone SVG image from the root `width`/`height`
+    /// attributes. When those attributes disagree with the used CSS box (icons
+    /// declare `width="20"` but are styled to 14px, or CSS-only sized SVGs have
+    /// no attributes at all), the standalone image is scaled/cropped against a
+    /// stale viewport: icons get drawn at the wrong scale and clipped, or (with
+    /// no viewport at all) usvg falls back to a 100x100 viewport and the layout
+    /// later clips the content away. Write the computed px size onto the cloned
+    /// root so the rasterization viewport matches the laid-out box.
     fn inline_svg_viewport_size(&self, cx: &mut JSContext, cloned_root: &Node) {
         use style::properties::{LonghandId, PropertyDeclarationId};
 
         let element = self.upcast::<Element>();
-        if element.has_attribute(&local_name!("viewBox")) {
-            return;
-        }
         let Some(cloned_root) = cloned_root.downcast::<Element>() else {
             return;
         };
@@ -255,9 +258,6 @@ impl SVGSVGElement {
             (local_name!("width"), LonghandId::Width),
             (local_name!("height"), LonghandId::Height),
         ] {
-            if element.has_attribute(&local_name) {
-                continue;
-            }
             let value = style.computed_value_to_string(PropertyDeclarationId::Longhand(longhand));
             let Some(number) = value.strip_suffix("px") else {
                 continue;
