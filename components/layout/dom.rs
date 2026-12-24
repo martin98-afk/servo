@@ -6,11 +6,13 @@ use std::cell::OnceCell;
 use std::marker::PhantomData;
 use std::sync::atomic::Ordering;
 
+use app_units::Au;
 use atomic_refcell::{AtomicRef, AtomicRefCell, AtomicRefMut};
 use layout_api::{
     GenericLayoutDataTrait, LayoutDataTrait, LayoutElement, LayoutElementType, LayoutNode,
     LayoutNodeType as ScriptLayoutNodeType, NodeRenderingType, SVGElementData,
 };
+use euclid::default::Size2D;
 use malloc_size_of_derive::MallocSizeOf;
 use script::layout_dom::ServoLayoutNode;
 use servo_arc::Arc as ServoArc;
@@ -465,6 +467,32 @@ impl GenericLayoutDataTrait for DOMLayoutData {
         let end =
             (range_in_text_run.end + start_in_ifc).to_utf8_code_units_in(AssumeUnder4GB, string);
         Some(string[start.0 as usize..end.0 as usize].to_owned())
+    }
+
+    fn query_container_size(&self, style: &ComputedValues) -> Size2D<Option<Au>> {
+        // Prefer the current computed style for definite sizes: a restyle can happen
+        // before layout updates the stored layout box (for example when a resize
+        // event changes the container's width).
+        let style_size = layout_api::container_query_size_from_style(style);
+        let inner = self.0.borrow();
+        let self_box = inner.self_box.borrow();
+        let layout_size = self_box.as_ref().and_then(|layout_box| {
+            layout_box
+                .with_base(|base| {
+                    let fragments = base.fragments();
+                    let box_fragment = fragments.first()?.retrieve_box_fragment()?;
+                    let size = box_fragment.content_rect().size;
+                    Some(Size2D::new(Some(size.width), Some(size.height)))
+                })
+                .flatten()
+        });
+        match layout_size {
+            Some(layout_size) => Size2D::new(
+                style_size.width.or(layout_size.width),
+                style_size.height.or(layout_size.height),
+            ),
+            None => style_size,
+        }
     }
 }
 

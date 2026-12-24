@@ -37,7 +37,7 @@ pub use container_timing_record::ContainerTimingRecord;
 use embedder_traits::{
     NamedCursor, ScriptToEmbedderChan, Theme, UntrustedNodeAddress, ViewportDetails,
 };
-use euclid::{Point2D, Rect};
+use euclid::{Point2D, Rect, default::Size2D};
 use fonts::{FontContext, WebFontDocumentContext, WebFontSetDifference};
 pub use largest_contentful_paint_candidate::LCPCandidate;
 pub use layout_damage::LayoutDamage;
@@ -112,6 +112,50 @@ pub trait GenericLayoutDataTrait: Any + MallocSizeOfTrait + Send + Sync + 'stati
     /// Get the text rendered by this node, if it is a `CharacterData` node and produces
     /// a `TextRun` in the box tree.
     fn rendered_text(&self, range: RangeAny<Utf32CodeUnits>) -> Option<String>;
+    /// The content box size of this node, used to resolve container query length
+    /// units during style computation. Implementations should prefer the size from
+    /// the last layout when a layout box exists and fall back to
+    /// [`container_query_size_from_style`] otherwise.
+    fn query_container_size(&self, style: &ComputedValues) -> Size2D<Option<Au>>;
+}
+
+/// Resolve a query container's content box size from its own computed style when no
+/// layout box is available yet (for example during the first style pass). Only definite
+/// lengths are reported; `auto`, percentages and intrinsic keywords return `None` so
+/// callers can fall back to the viewport size as the specification requires.
+pub fn container_query_size_from_style(style: &ComputedValues) -> Size2D<Option<Au>> {
+    use style::computed_values::box_sizing::T as BoxSizing;
+    use style::values::computed::{BorderStyle, BorderSideWidth, NonNegativeLengthPercentage, Size};
+    fn definite_length(value: &NonNegativeLengthPercentage) -> Option<Au> {
+        value.0.to_length().map(Au::from)
+    }
+    fn border_width(width: &BorderSideWidth, style: BorderStyle) -> Au {
+        if style.none_or_hidden() { Au(0) } else { width.0 }
+    }
+    let position = style.get_position();
+    let mut width = match position.get_width() {
+        Size::LengthPercentage(value) => definite_length(value),
+        _ => None,
+    };
+    let mut height = match position.get_height() {
+        Size::LengthPercentage(value) => definite_length(value),
+        _ => None,
+    };
+    if position.box_sizing == BoxSizing::BorderBox {
+        let padding = style.get_padding();
+        let border = style.get_border();
+        let horizontal = definite_length(&padding.padding_left).unwrap_or(Au(0)) +
+            definite_length(&padding.padding_right).unwrap_or(Au(0)) +
+            border_width(&border.border_left_width, border.border_left_style) +
+            border_width(&border.border_right_width, border.border_right_style);
+        let vertical = definite_length(&padding.padding_top).unwrap_or(Au(0)) +
+            definite_length(&padding.padding_bottom).unwrap_or(Au(0)) +
+            border_width(&border.border_top_width, border.border_top_style) +
+            border_width(&border.border_bottom_width, border.border_bottom_style);
+        width = width.map(|value| (value - horizontal).max(Au(0)));
+        height = height.map(|value| (value - vertical).max(Au(0)));
+    }
+    Size2D::new(width, height)
 }
 
 pub trait LayoutDataTrait: GenericLayoutDataTrait + Default {}

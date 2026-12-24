@@ -460,8 +460,18 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
         self.element.namespace()
     }
 
-    fn query_container_size(&self, _display: &Display) -> Size2D<Option<app_units::Au>> {
-        todo!();
+    fn query_container_size(
+        &self,
+        display: &Display,
+        style: &ComputedValues,
+    ) -> Size2D<Option<app_units::Au>> {
+        if display.is_contents() {
+            return Size2D::new(None, None);
+        }
+        match self.as_node().node.layout_data() {
+            Some(layout_data) => layout_data.query_container_size(style),
+            None => layout_api::container_query_size_from_style(style),
+        }
     }
 
     fn has_selector_flags(&self, flags: ElementSelectorFlags) -> bool {
