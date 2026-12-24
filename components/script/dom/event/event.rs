@@ -39,6 +39,7 @@ use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
+use crate::dom::document::documentfragment::DocumentFragment;
 use crate::dom::document::Document;
 use crate::dom::element::Element;
 use crate::dom::eventtarget::{EventListeners, EventTarget, ListenerPhase};
@@ -692,7 +693,21 @@ impl Event {
             // host; dispatching default actions there drops <select> popups and
             // input focus handling inside shadow roots.
             if let Some(node) = original_target.downcast::<Node>() {
-                let vtable = vtable_for(node);
+                // Element-backed pseudo-elements (e.g. `::slider-thumb` in the UA
+                // shadow tree of `<input type=range>`) are implementation details of
+                // their host. Events hit-tested on them must run the host's default
+                // action, otherwise input controls never see those events.
+                let host = node
+                    .implemented_pseudo_element()
+                    .and_then(|_| node.containing_shadow_root())
+                    .and_then(|shadow_root| {
+                        shadow_root.upcast::<DocumentFragment>().host()
+                    });
+                let default_action_target = match host.as_deref() {
+                    Some(host) => host.upcast::<Node>(),
+                    None => node,
+                };
+                let vtable = vtable_for(default_action_target);
                 vtable.handle_event(cx, self);
             }
         }
