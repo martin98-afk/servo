@@ -430,6 +430,30 @@ impl VirtualMethods for SVGSVGElement {
         Some(self.upcast::<SVGGraphicsElement>() as &dyn VirtualMethods)
     }
 
+    fn cloning_steps(
+        &self,
+        cx: &mut js::context::JSContext,
+        copy: &Node,
+        maybe_doc: Option<&Document>,
+        clone_children: CloneChildrenFlag,
+    ) {
+        if let Some(super_type) = self.super_type() {
+            super_type.cloning_steps(cx, copy, maybe_doc, clone_children);
+        }
+        // Cloning copies attributes without going through `parse_plain_attribute`, so the
+        // cached viewBox ratio would stay unset on the copy (cloneNode / `icon()` templates).
+        // Recompute it from the copied attribute so layout sees the real viewBox.
+        let Some(copy_svg) = copy.downcast::<SVGSVGElement>() else {
+            return;
+        };
+        let view_box = copy_svg
+            .upcast::<Element>()
+            .get_string_attribute(&local_name!("viewBox"));
+        copy_svg
+            .viewbox_ratio
+            .set(copy_svg.ratio_from_view_box(Some(&view_box)));
+    }
+
     fn attribute_affects_presentational_hints(&self, attr: AttrRef<'_>) -> bool {
         match attr.local_name() {
             &local_name!("width") | &local_name!("height") => true,

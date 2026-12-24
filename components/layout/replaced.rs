@@ -652,17 +652,13 @@ impl ReplacedContents {
                         return vec![];
                     };
                     if !has_viewbox {
+                        // `fallback.metadata` is the rasterized image size in device pixels;
+                        // layout rects are CSS pixels, so undo the DPR before using it.
+                        let dpr = layout_context.style_context.device_pixel_ratio().0;
+                        let dpr = if dpr.is_finite() && dpr > 0.0 { dpr } else { 1.0 };
                         rect = PhysicalSize::new(
-                            fallback
-                                .metadata
-                                .width
-                                .try_into()
-                                .map_or(MAX_AU, Au::from_px),
-                            fallback
-                                .metadata
-                                .height
-                                .try_into()
-                                .map_or(MAX_AU, Au::from_px),
+                            Au::from_f32_px(fallback.metadata.width as f32 / dpr),
+                            Au::from_f32_px(fallback.metadata.height as f32 / dpr),
                         )
                         .into();
                     }
