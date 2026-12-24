@@ -16,6 +16,7 @@ use std::{fmt, mem};
 
 use app_units::Au;
 use atomic_refcell::{AtomicRef, AtomicRefCell};
+use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use cssparser::match_ignore_ascii_case;
 use dom_struct::dom_struct;
 use embedder_traits::EmbedderMsg;
@@ -4612,13 +4613,13 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         let promise = Promise::new_in_realm(cx);
         let document = self.owner_document();
         let window = document.window();
-        // Capture is scoped to the focused top-level browsing context. Nested
-        // contexts require cross-pipeline coordination and sandbox checks.
+        // The request is allowed from focused nested browsing contexts as long as their
+        // active sandboxing flag set does not have the sandboxed pointer lock flag set.
         let error = if !self.is_connected() || !document.HasFocus() || document.Hidden() {
             Some(Error::WrongDocument(None))
-        } else if !document.active_sandboxing_flag_set().is_empty()
-            || window.parent_info().is_some()
-            || self.upcast::<Node>().containing_shadow_root().is_some()
+        } else if document.has_active_sandboxing_flag(
+            SandboxingFlagSet::SANDBOXED_POINTER_LOCK_BROWSING_CONTEXT_FLAG,
+        ) || self.upcast::<Node>().containing_shadow_root().is_some()
         {
             Some(Error::NotAllowed(None))
         } else if document.pointer_lock_element().is_none() && !window.has_transient_activation() {

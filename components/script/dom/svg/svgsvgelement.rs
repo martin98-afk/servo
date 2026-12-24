@@ -448,10 +448,11 @@ impl VirtualMethods for SVGSVGElement {
         };
         let view_box = copy_svg
             .upcast::<Element>()
-            .get_string_attribute(&local_name!("viewBox"));
+            .get_attribute_string_value_with_namespace(&ns!(), &local_name!("viewBox"))
+            .map(DOMString::from);
         copy_svg
             .viewbox_ratio
-            .set(copy_svg.ratio_from_view_box(Some(&view_box)));
+            .set(copy_svg.ratio_from_view_box(view_box.as_ref()));
     }
 
     fn attribute_affects_presentational_hints(&self, attr: AttrRef<'_>) -> bool {
