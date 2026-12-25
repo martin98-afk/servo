@@ -116,3 +116,14 @@ VIEW_SHARED=1 VIEW_ROWS=100 VIEW_WIDTH=1280 VIEW_HEIGHT=720 "$PROBE" --ignored -
 6 页 800×360 文字场景重复合成并交换 IOSurface，各模式轮流运行 3 轮，每轮 100 次。独立上下文的 P50 和 P95 分别为 1.367 ms 和 1.885 ms，共享双缓冲为 0.803 ms 和 1.242 ms。这里分别取三轮 P50 和三轮 P95 的中位数。单页变化时独立上下文可以只重画变化的页面，该场景需另测。
 
 共享标签页的轻量页预算检查通过。同屏模式整体未通过。800×360 追加 100 行的双缓冲场景，3 轮都在新增第 5 页时超标。1280×720 双缓冲的每次新增均超过 10 MB。以上结果仅覆盖 Servo 离屏进程，DriFox 宿主的异步回执和 Qt 显示尚未接入分区协议。
+
+## 第二阶段的持久画布与局部重绘
+
+DriFox 的 macOS 本地助手卡片现在可以由 `drifox-servo-host` 分组接入上述分区接口。旧表格仍是第一阶段的 Servo 单进程数据，宿主和 Qt 端的对照见 DriFox 仓库的 `docs/perf/perf-ledger.md`。
+
+1. 通过 `SoftwareRenderingContext::new_retained` 创建仅用于合成和同步读回的持久表面。它不交换缓冲区，`present()` 无操作，异步 IOSurface 导出返回错误。原有普通上下文仍整帧绘制。
+2. 给同一上下文的所有可见页调用一次 `WebView::set_shared_viewports`。布局变更后继续驱动事件循环，等 `has_pending_frames()` 变为假，再按新坐标分发。位置、大小均为物理像素。
+3. 每次合成只需在其中一页调用 `paint_with_damage()`，返回相对整张画布、以左上角为原点的变化矩形。只读与目标视口相交的区域，OpenGL 读回时转换纵坐标。帧之间必须保留画布内容。新表面、布局变化及多帧积压时完整合成，防止只应用最后一次更新的脏区。未返回变化区域时无需发布增量。
+4. 单页滚远时先隐藏，再从分区移除。全部隐藏后可以调用 `park_shared_viewports()` 收到 1×1 并通知 WebRender 释放缓存。恢复时重新分区、显示，再同步首帧。页面的原有布局尺寸、滚动状态和脚本实例仍然存在。
+
+运行 `cargo nextest run --locked -p servo --features default_web_features,storage-sql-conformance --test shared_viewports` 可检查异色页面的边界像素、页面更新、收起恢复、脚本状态、输入和非法分区。基准中的 10 MB 预算继续按新增页实际增量报告，不能通过降分辨率或销毁文档来达标。

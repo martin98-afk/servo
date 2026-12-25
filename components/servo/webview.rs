@@ -540,6 +540,11 @@ impl WebView {
         first.servo().paint().set_shared_viewports(size, &layout)
     }
 
+    /// 仅在所有页面隐藏时将共享画布收缩至 1×1，保留各页原有布局。
+    pub fn park_shared_viewports(&self) -> Result<(), crate::SharedViewportError> {
+        self.servo().paint().park_shared_viewports(self.id())
+    }
+
     /// Request that the given [`WebView`]'s [`RenderingContext`] be resized. Note that the
     /// minimum size for a WebView is 1 pixel by 1 pixel so any requested size will be
     /// clamped by that value.
@@ -826,8 +831,20 @@ impl WebView {
 
     /// Paint the contents of this [`WebView`] into its [`RenderingContext`].
     pub fn paint(&self) {
-        self.servo().paint().render(self.id());
+        let _ = self.paint_with_damage();
+    }
+
+    /// 绘制一次共享画布，返回左上角为原点的物理像素变化区域，未变化时返回 None。
+    /// 持久画布不能调用 present，普通画布仍报告整帧。
+    pub fn paint_with_damage(&self) -> Option<DeviceIntRect> {
+        let damage = self.servo().paint().render(self.id());
         self.servo().run_pending_paint_callbacks();
+        damage
+    }
+
+    /// 分区变更后等显示列表抵达再按新区域分发像素。
+    pub fn has_pending_frames(&self) -> bool {
+        self.servo().paint().has_pending_frames(self.id())
     }
 
     /// Get the [`UserContentManager`] associated with this [`WebView`].

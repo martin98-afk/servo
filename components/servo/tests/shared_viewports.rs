@@ -263,3 +263,54 @@ fn synchronous_surface_can_be_repainted_and_resized() {
         output.present_iosurface().unwrap();
     }
 }
+
+#[test]
+fn retained_canvas_parks_without_changing_layout() {
+    let test = ServoTest::new();
+    let output = Rc::new(SoftwareRenderingContext::new_retained(PhysicalSize::new(1, 1)).unwrap());
+    let context: Rc<dyn RenderingContext> = output.clone();
+    let a = open(&test, &context, "red", 1.);
+    let b = open(&test, &context, "blue", 1.);
+    let size = PhysicalSize::new(360, 300);
+    let regions = [(&a, region(0, 0, 360, 150)), (&b, region(0, 150, 360, 150))];
+    WebView::set_shared_viewports(size, &regions).unwrap();
+    // 初始空文档同样能完成截图，等两页的目标文档都加载完再检查像素。
+    assert_eq!(read(&test, &a, "document.body.style.background"), "red");
+    assert_eq!(read(&test, &b, "document.body.style.background"), "blue");
+    check_pixels(&capture(&test, &a, None), 360, 150, [255, 0, 0]);
+    check_pixels(&capture(&test, &b, None), 360, 150, [0, 0, 255]);
+    assert_eq!(
+        a.park_shared_viewports(),
+        Err(SharedViewportError::MissingView)
+    );
+    // 意外调用 present 也不能换走持久表面。
+    output.present();
+    #[cfg(target_os = "macos")]
+    assert!(output.present_iosurface().is_err());
+    evaluate_javascript(
+        &test,
+        b.clone(),
+        "window.counter=123; document.body.style.background='lime'",
+    )
+    .unwrap();
+    check_pixels(&capture(&test, &b, None), 360, 150, [0, 255, 0]);
+    check_pixels(&capture(&test, &a, None), 360, 150, [255, 0, 0]);
+    a.hide();
+    b.hide();
+    a.park_shared_viewports().unwrap();
+    assert_eq!(output.size(), PhysicalSize::new(1, 1));
+    assert!(a.viewport_rect().is_empty());
+    assert_eq!(
+        read(
+            &test,
+            &b,
+            "JSON.stringify([innerWidth,innerHeight,counter])"
+        ),
+        "[360,150,123]"
+    );
+    WebView::set_shared_viewports(size, &regions).unwrap();
+    a.show();
+    b.show();
+    check_pixels(&capture(&test, &b, None), 360, 150, [0, 255, 0]);
+    check_pixels(&capture(&test, &a, None), 360, 150, [255, 0, 0]);
+}

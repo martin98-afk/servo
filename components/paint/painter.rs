@@ -82,6 +82,10 @@ use crate::{Paint, SharedViewportError};
 pub(crate) struct Painter {
     /// 分区时每个页面拥有独立视口，共享同一份根显示列表。
     pub(crate) partitioned: bool,
+    /// 新分配或重新排布画布后，第一帧不能沿用旧像素。
+    invalidate_canvas: bool,
+    /// WebRender 脏区只针对上一帧，积压多帧时必须完整合成。
+    unpainted_frames: Cell<usize>,
     /// The [`RenderingContext`] instance that webrender targets, which is the viewport.
     pub(crate) rendering_context: Rc<dyn RenderingContext>,
 
@@ -250,6 +254,13 @@ impl Painter {
         let chunk_pool = shared_pool(&paint.chunk_pool, webrender::ChunkPool::new);
 
         let mut options = webrender::WebRenderOptions::default();
+        if rendering_context.retains_back_buffer() {
+            options.compositor_config = webrender::CompositorConfig::Draw {
+                max_partial_present_rects: 1,
+                draw_previous_partial_present_regions: false,
+                partial_present: None,
+            };
+        }
         if rendering_context.use_compact_texture_cache() {
             // 单张 2048² 彩色字形图集占用 16 MiB。按 512² 分配，内容增多时由
             // WebRender 增加图集或使用独立纹理，保持原有分辨率和抗锯齿。
@@ -313,6 +324,8 @@ impl Painter {
 
         let painter = Painter {
             partitioned: false,
+            invalidate_canvas: true,
+            unpainted_frames: Cell::new(0),
             painter_id,
             embedder_to_constellation_sender,
             webview_renderers: Default::default(),
@@ -445,7 +458,7 @@ impl Painter {
     }
 
     #[servo_tracing::instrument(skip_all)]
-    pub(crate) fn render(&mut self, time_profiler_channel: &ProfilerChan) {
+    pub(crate) fn render(&mut self, time_profiler_channel: &ProfilerChan) -> Option<DeviceIntRect> {
         let refresh_driver = self.refresh_driver.clone();
         let notified_refresh_driver_observers = refresh_driver.notify_will_paint(self);
 
@@ -455,6 +468,12 @@ impl Painter {
         self.assert_no_gl_error();
 
         self.rendering_context.prepare_for_rendering();
+        let retained = self.rendering_context.retains_back_buffer();
+        let full = !retained || self.invalidate_canvas || self.unpainted_frames.get() > 1;
+        // 布局提交和渲染异步进行，未抵达的新显示列表不能复用旧帧。
+        let keep_invalid = self.invalidate_canvas && self.has_pending_frames();
+        let size = self.rendering_context.size2d().to_i32();
+        let mut damage = None;
 
         time_profile!(
             ProfilerCategory::Painting,
@@ -465,12 +484,28 @@ impl Painter {
                     renderer.update();
                 }
 
-                // Paint the scene.
-                // TODO(gw): Take notice of any errors the renderer returns!
-                self.clear_background();
+                if full {
+                    self.clear_background();
+                }
                 if let Some(renderer) = self.webrender_renderer.as_mut() {
-                    let size = self.rendering_context.size2d().to_i32();
-                    renderer.render(size, 0 /* buffer_age */).ok();
+                    if retained && full {
+                        renderer.force_redraw();
+                    }
+                    match renderer.render(size, 0) {
+                        Ok(results) => {
+                            self.invalidate_canvas = keep_invalid;
+                            self.unpainted_frames.set(self.pending_frames.get());
+                            damage = if full {
+                                Some(DeviceIntRect::from_size(size))
+                            } else {
+                                results.dirty_rects.into_iter().reduce(|a, b| a.union(&b))
+                            };
+                        },
+                        Err(errors) => {
+                            self.invalidate_canvas = true;
+                            error!("画布合成失败 {errors:?}");
+                        },
+                    }
                 }
             }
         );
@@ -485,6 +520,7 @@ impl Painter {
 
         self.screenshot_taker.maybe_take_screenshots(self);
         self.send_pending_paint_metrics_messages_after_composite();
+        damage
     }
 
     fn clear_background(&self) {
@@ -646,6 +682,7 @@ impl Painter {
     pub(crate) fn generate_frame(&self, transaction: &mut Transaction, reason: RenderReasons) {
         transaction.generate_frame(0, true /* present */, false /* tracked */, reason);
         self.pending_frames.set(self.pending_frames.get() + 1);
+        self.unpainted_frames.set(self.unpainted_frames.get() + 1);
     }
 
     pub(crate) fn hit_test_at_point_with_api_and_document(
@@ -802,6 +839,7 @@ impl Painter {
     /// for each visible top-level browsing context, applying a transformation on the root for
     /// pinch zoom, page zoom, and HiDPI scaling.
     fn send_root_pipeline_display_list(&mut self) {
+        self.invalidate_canvas = true;
         let mut transaction = Transaction::new();
         self.send_root_pipeline_display_list_in_transaction(&mut transaction);
         self.generate_frame(&mut transaction, RenderReasons::SCENE);
@@ -1107,6 +1145,7 @@ impl Painter {
 
         let epoch = display_list_info.epoch.into();
         let first_reflow = display_list_info.first_reflow;
+        self.invalidate_canvas |= details.display_list_epoch.is_none();
         if details.first_paint_metric == PaintMetricState::Waiting &&
             display_list_info
                 .paint_timing_report
@@ -1557,6 +1596,10 @@ impl Painter {
             changed |= renderer.set_viewport(mode, rect);
         }
         if changed {
+            self.invalidate_canvas = true;
+            if self.is_parked() {
+                self.webrender_api.notify_memory_pressure();
+            }
             self.send_root_pipeline_display_list_in_transaction(&mut transaction);
             self.generate_frame(&mut transaction, RenderReasons::SCENE);
             self.send_transaction(transaction);

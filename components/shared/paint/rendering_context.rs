@@ -37,6 +37,11 @@ pub trait RenderingContext {
         false
     }
 
+    /// 宿主保留上一帧，不做交换，可使用 WebRender 的局部合成。
+    fn retains_back_buffer(&self) -> bool {
+        false
+    }
+
     /// Prepare this [`RenderingContext`] to be rendered upon by Servo. For instance,
     /// by binding a framebuffer to the current OpenGL context.
     fn prepare_for_rendering(&self) {}
@@ -336,6 +341,7 @@ pub struct SoftwareRenderingContext {
     size: Cell<PhysicalSize<u32>>,
     surfman_rendering_info: SurfmanRenderingContext,
     swap_chain: SwapChain<Device>,
+    retained: bool,
 }
 
 /// A native surface exported for a compositor in another process.
@@ -382,6 +388,10 @@ impl SoftwareRenderingContext {
     pub fn present_iosurface(&self) -> Result<surfman::cgl::surface::NativeSurface, Error> {
         use surfman::chains::SwapChainAPI;
 
+        if self.retained {
+            return Err(Error::Failed);
+        }
+
         let device = &mut self.surfman_rendering_info.device.borrow_mut();
         let context = &mut self.surfman_rendering_info.context.borrow_mut();
         self.surfman_rendering_info.gleam_gl.finish();
@@ -400,6 +410,10 @@ impl SoftwareRenderingContext {
     pub fn present_shared_surface(&self) -> Result<SharedSurface, Error> {
         use surfman::chains::SwapChainAPI;
 
+        if self.retained {
+            return Err(Error::Failed);
+        }
+
         let device = &mut self.surfman_rendering_info.device.borrow_mut();
         let context = &mut self.surfman_rendering_info.context.borrow_mut();
         self.surfman_rendering_info.gleam_gl.finish();
@@ -416,6 +430,10 @@ impl SoftwareRenderingContext {
     #[cfg(all(unix, not(target_os = "macos")))]
     pub fn present_shared_surface(&self) -> Result<SharedSurface, Error> {
         use surfman::chains::SwapChainAPI;
+
+        if self.retained {
+            return Err(Error::Failed);
+        }
 
         let device = &mut self.surfman_rendering_info.device.borrow_mut();
         let context = &mut self.surfman_rendering_info.context.borrow_mut();
@@ -444,6 +462,13 @@ impl SoftwareRenderingContext {
         let info =
             SurfmanRenderingContext::with_attributes(device, None, ContextAttributeFlags::ALPHA)?;
         Self::with_rendering_info(size, info)
+    }
+
+    /// 用于局部读回的持久画布。调用方必须从当前帧缓冲读取，不能交换前后缓冲。
+    pub fn new_retained(size: PhysicalSize<u32>) -> Result<Self, Error> {
+        let mut context = Self::new_for_compositing(size)?;
+        context.retained = true;
+        Ok(context)
     }
 
     /// Use the hardware adapter for an offscreen surface with the same readback
@@ -502,6 +527,7 @@ impl SoftwareRenderingContext {
             size: Cell::new(size),
             surfman_rendering_info,
             swap_chain,
+            retained: false,
         })
     }
 }
@@ -515,6 +541,10 @@ impl Drop for SoftwareRenderingContext {
 }
 
 impl RenderingContext for SoftwareRenderingContext {
+    fn retains_back_buffer(&self) -> bool {
+        self.retained
+    }
+
     fn use_compact_texture_cache(&self) -> bool {
         true
     }
@@ -552,6 +582,9 @@ impl RenderingContext for SoftwareRenderingContext {
 
     #[servo_tracing::instrument(skip_all, name = "SoftwareRenderingContext::present")]
     fn present(&self) {
+        if self.retained {
+            return;
+        }
         let device = &mut self.surfman_rendering_info.device.borrow_mut();
         let context = &mut self.surfman_rendering_info.context.borrow_mut();
         let _ = self

@@ -768,10 +768,23 @@ impl Paint {
         layout: &[(WebViewId, DeviceIntRect)],
     ) -> Result<(), SharedViewportError> {
         let (first, _) = layout.first().ok_or(SharedViewportError::Empty)?;
+        self.apply_shared_viewports(*first, size, layout)
+    }
+
+    pub fn park_shared_viewports(&self, id: WebViewId) -> Result<(), SharedViewportError> {
+        self.apply_shared_viewports(id, PhysicalSize::new(1, 1), &[])
+    }
+
+    fn apply_shared_viewports(
+        &self,
+        id: WebViewId,
+        size: PhysicalSize<u32>,
+        layout: &[(WebViewId, DeviceIntRect)],
+    ) -> Result<(), SharedViewportError> {
         if self.shutdown_state() != ShutdownState::NotShuttingDown {
             return Err(SharedViewportError::ContextUnavailable);
         }
-        self.maybe_painter_mut((*first).into())
+        self.maybe_painter_mut(id.into())
             .ok_or(SharedViewportError::ContextUnavailable)?
             .set_shared_viewports(size, layout)
     }
@@ -805,9 +818,13 @@ impl Paint {
     }
 
     /// Render the WebRender scene to the active `RenderingContext`.
-    pub fn render(&self, webview_id: WebViewId) {
+    pub fn render(&self, webview_id: WebViewId) -> Option<DeviceIntRect> {
         self.painter_mut(webview_id.into())
-            .render(&self.time_profiler_chan);
+            .render(&self.time_profiler_chan)
+    }
+
+    pub fn has_pending_frames(&self, webview_id: WebViewId) -> bool {
+        self.painter(webview_id.into()).has_pending_frames()
     }
 
     /// Get the message receiver for this [`Paint`].
