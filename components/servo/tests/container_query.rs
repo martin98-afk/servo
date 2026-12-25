@@ -44,9 +44,19 @@ fn container_query_length_units_resolve_against_container() {
     show_webview_and_wait_for_rendering_to_be_ready(&servo_test, &webview, &delegate);
     let result = evaluate_javascript(
         &servo_test,
-        webview,
+        webview.clone(),
         "getComputedStyle(document.getElementById('child')).width + ',' + \
          getComputedStyle(document.getElementById('inner')).width",
     );
     assert_eq!(result, Ok(JSValue::String("30px,135px".into())));
+
+    let resized = evaluate_javascript(
+        &servo_test,
+        webview,
+        "document.getElementById('container').style.width = '400px'; \
+         document.getElementById('border-box').style.width = '400px'; \
+         getComputedStyle(document.getElementById('child')).width + ',' + \
+         getComputedStyle(document.getElementById('inner')).width",
+    );
+    assert_eq!(resized, Ok(JSValue::String("40px,185px".into())));
 }

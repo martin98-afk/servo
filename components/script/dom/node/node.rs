@@ -207,7 +207,8 @@ bitflags! {
         /// animating image. This flag is never cleared once it is set.
         const HAS_EVER_ANIMATED = 1 << 3;
 
-        // There is one free bit here.
+        /// 子树曾包含内联 SVG，含影子树。移除时不清除，避免扫描兄弟子树。
+        const MAY_HAVE_SVG_DESCENDANTS = 1 << 4;
 
         /// Whether the style declarations mapped from attributes (presentational hints)
         /// have been resolved already and are up-to-date.
@@ -361,6 +362,18 @@ impl Node {
 
         new_child.parent_node.set(Some(self));
         self.children_count.set(self.children_count.get() + 1);
+
+        // 包括整棵子树移动、离线构造后挂载和影子宿主换父节点。
+        if new_child.get_flag(NodeFlags::MAY_HAVE_SVG_DESCENDANTS) ||
+            new_child.is::<SVGSVGElement>()
+        {
+            for ancestor in self.inclusive_ancestors_unrooted(cx.no_gc(), ShadowIncluding::Yes) {
+                if ancestor.get_flag(NodeFlags::MAY_HAVE_SVG_DESCENDANTS) {
+                    break;
+                }
+                ancestor.set_flag(NodeFlags::MAY_HAVE_SVG_DESCENDANTS, true);
+            }
+        }
 
         let parent_is_in_a_document_tree = self.is_in_a_document_tree();
         let parent_in_shadow_tree = self.is_in_a_shadow_tree();
@@ -993,7 +1006,7 @@ impl Node {
         if !self.owner_doc_unrooted(no_gc).has_svg_root() {
             return;
         }
-        for ancestor in self.inclusive_ancestors(ShadowIncluding::No) {
+        for ancestor in self.inclusive_ancestors_unrooted(no_gc, ShadowIncluding::No) {
             if let Some(svg) = ancestor.downcast::<SVGSVGElement>() {
                 svg.invalidate_cached_serialized_subtree(no_gc);
             }
@@ -1009,12 +1022,20 @@ impl Node {
     /// lookup in `invalidate_svg_serialization_caches` never reaches them. Walk
     /// descendants (including shadow trees) and drop their caches too.
     pub(crate) fn invalidate_descendant_svg_serialization_caches(&self, no_gc: &NoGC) {
-        if !self.owner_doc_unrooted(no_gc).has_svg_root() {
+        if !self.get_flag(NodeFlags::MAY_HAVE_SVG_DESCENDANTS) {
             return;
         }
-        for node in self.traverse_preorder(ShadowIncluding::Yes) {
+        let mut nodes = self.traverse_preorder_unrooted(no_gc, ShadowIncluding::Yes);
+        // 自身已在向上查找时处理过。即使没有 SVG 后代，当前节点仍可能是 SVG 根。
+        nodes.next();
+        while let Some(node) = nodes.peek() {
             if let Some(svg) = node.downcast::<SVGSVGElement>() {
                 svg.invalidate_cached_serialized_subtree(no_gc);
+            }
+            if node.get_flag(NodeFlags::MAY_HAVE_SVG_DESCENDANTS) {
+                nodes.next();
+            } else {
+                nodes.next_skipping_children();
             }
         }
     }

@@ -796,16 +796,19 @@ impl ImageCacheStore {
         origin: &ImmutableOrigin,
         cors_setting: &Option<CorsSettings>,
     ) {
-        if let Some(loaded_image) =
+        let Some(loaded_image) =
             self.completed_loads
-                .remove(&(url.clone(), origin.clone(), *cors_setting)) &&
-            let ImageResponse::Loaded(Image::Raster(image), _) = loaded_image.image_response &&
-            let Some(id) = image.id
-        {
-            self.paint_api.update_images(
-                self.webview_id.into(),
-                vec![ImageUpdate::DeleteImage(id)].into(),
-            );
+                .remove(&(url.clone(), origin.clone(), *cors_setting))
+        else {
+            return;
+        };
+        match loaded_image.image_response {
+            ImageResponse::Loaded(Image::Raster(image), _) => self.delete_raster_image(&image),
+            ImageResponse::Loaded(Image::Vector(image), _) => {
+                // 首次栅格化前还没有 SVG UUID 映射，需要按解码 ID 释放图形树。
+                self.vector_images.remove(&image.id);
+            },
+            ImageResponse::FailedToLoadOrDecode | ImageResponse::MetadataLoaded(_) => {},
         }
     }
 

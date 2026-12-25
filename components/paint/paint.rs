@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::env;
 use std::fs::create_dir_all;
 use std::rc::Rc;
+use std::sync::Weak;
 #[cfg(feature = "webgl")]
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -127,6 +128,10 @@ pub struct Paint {
     /// a single [`RenderingContext`].
     painters: Vec<Rc<RefCell<Painter>>>,
 
+    /// 各渲染器共享工作线程和临时内存块，最后一个渲染器退出时即可回收。
+    pub(crate) workers: RefCell<Weak<rayon::ThreadPool>>,
+    pub(crate) chunk_pool: RefCell<Weak<webrender::ChunkPool>>,
+
     /// See [`PendingCallbacks`].
     pub(crate) pending_callbacks: PendingCallbacks,
 
@@ -241,6 +246,8 @@ impl Paint {
         };
         Rc::new(RefCell::new(Paint {
             painters: Default::default(),
+            workers: Default::default(),
+            chunk_pool: Default::default(),
             pending_callbacks: Default::default(),
             paint_proxy: state.paint_proxy,
             event_loop_waker: state.event_loop_waker,
@@ -720,6 +727,11 @@ impl Paint {
             .set_webview_hidden(webview_id, false)
     }
 
+    pub fn show_webview_exclusively(&self, webview_id: WebViewId) {
+        self.painter_mut(webview_id.into())
+            .show_webview_exclusively(webview_id);
+    }
+
     pub fn hide_webview(&self, webview_id: WebViewId) -> Result<(), UnknownWebView> {
         self.painter_mut(webview_id.into())
             .set_webview_hidden(webview_id, true)
@@ -805,7 +817,7 @@ impl Paint {
         }
 
         for (painter_id, repaint_needed) in saw_webrender_frame_ready_for_painter.iter() {
-            if let Some(painter) = self.maybe_painter(*painter_id) {
+            if let Some(mut painter) = self.maybe_painter_mut(*painter_id) {
                 painter.handle_new_webrender_frame_ready(*repaint_needed);
             }
         }

@@ -138,6 +138,19 @@ pub(crate) struct Painter {
     property_binding_key_counter: Cell<u64>,
 }
 
+fn shared_pool<T>(
+    slot: &std::cell::RefCell<std::sync::Weak<T>>,
+    create: impl FnOnce() -> T,
+) -> Arc<T> {
+    let mut slot = slot.borrow_mut();
+    if let Some(pool) = slot.upgrade() {
+        return pool;
+    }
+    let pool = Arc::new(create());
+    *slot = Arc::downgrade(&pool);
+    pool
+}
+
 impl Drop for Painter {
     fn drop(&mut self) {
         if let Err(error) = self.rendering_context.make_current() {
@@ -213,11 +226,11 @@ impl Painter {
         } else {
             UploadMethod::PixelBuffer(ONE_TIME_USAGE_HINT)
         };
-        let worker_threads = std::thread::available_parallelism()
-            .map(|i| i.get())
-            .unwrap_or(pref!(thread_pool_fallback_workers) as usize)
-            .min(pref!(thread_pool_webrender_workers_max).max(1) as usize);
-        let workers = Some(Arc::new(
+        let workers = shared_pool(&paint.workers, || {
+            let worker_threads = std::thread::available_parallelism()
+                .map(|i| i.get())
+                .unwrap_or(pref!(thread_pool_fallback_workers) as usize)
+                .min(pref!(thread_pool_webrender_workers_max).max(1) as usize);
             rayon::ThreadPoolBuilder::new()
                 .num_threads(worker_threads)
                 .thread_name(|idx| format!("WRWorker#{}", idx))
@@ -228,8 +241,24 @@ impl Painter {
                     )
                 })
                 .build()
-                .expect("Unable to initialize WebRender worker pool."),
-        ));
+                .expect("Unable to initialize WebRender worker pool.")
+        });
+        let chunk_pool = shared_pool(&paint.chunk_pool, webrender::ChunkPool::new);
+
+        let mut options = webrender::WebRenderOptions::default();
+        if rendering_context.use_compact_texture_cache() {
+            // 单张 2048² 彩色字形图集占用 16 MiB。按 512² 分配，内容增多时由
+            // WebRender 增加图集或使用独立纹理，保持原有分辨率和抗锯齿。
+            options.texture_cache_config = webrender::TextureCacheConfig {
+                color8_linear_texture_size: 512,
+                color8_glyph_texture_size: 512,
+                alpha8_glyph_texture_size: 512,
+                alpha8_texture_size: 512,
+                ..webrender::TextureCacheConfig::DEFAULT
+            };
+            options.upload_pbo_default_size = 64 * 1024;
+            options.picture_tile_size = Some(Size2D::new(256, 256));
+        }
 
         let painter_id = PainterId::next();
         let (mut webrender_renderer, webrender_api_sender) = webrender::create_webrender_instance(
@@ -254,7 +283,8 @@ impl Painter {
                 enable_dithering: true,
                 clear_color,
                 upload_method,
-                workers,
+                workers: Some(workers),
+                chunk_pool: Some(chunk_pool),
                 size_of_op: Some(servo_allocator::usable_size),
                 // This ensures that we can use the `PainterId` as the `IdNamespace`, which allows mapping
                 // from `FontKey`, `FontInstanceKey`, and `ImageKey` back to `PainterId`.
@@ -262,7 +292,7 @@ impl Painter {
                 render_backend_hooks: Some(Box::new(BoostWebRenderThread)),
                 scene_builder_hooks: Some(Box::new(BoostWebRenderThread)),
                 shared_font_namespace: Some(painter_id.into()),
-                ..Default::default()
+                ..options
             },
             None,
         )
@@ -1356,6 +1386,24 @@ impl Painter {
         self.webview_renderers.is_empty()
     }
 
+    /// 同一绘图上下文仅保留目标页面可见，整次切换只提交一份根显示列表。
+    pub(crate) fn show_webview_exclusively(&mut self, id: WebViewId) {
+        assert!(self.webview_renderers.contains_key(&id));
+        let mut changed = false;
+        for (other, renderer) in &mut self.webview_renderers {
+            changed |= renderer.set_hidden(*other != id);
+        }
+        if changed {
+            self.send_root_pipeline_display_list();
+        }
+    }
+
+    fn is_parked(&self) -> bool {
+        self.rendering_context.use_compact_texture_cache() &&
+            self.rendering_context.size() == PhysicalSize::new(1, 1) &&
+            self.webview_renderers.values().all(WebViewRenderer::hidden)
+    }
+
     pub(crate) fn set_webview_hidden(
         &mut self,
         webview_id: WebViewId,
@@ -1367,6 +1415,10 @@ impl Painter {
         };
         if !webview_renderer.set_hidden(hidden) {
             return Ok(());
+        }
+        // 宿主已将全部页面隐藏并收缩交换链，恢复时会重新提交显示列表。
+        if hidden && self.is_parked() {
+            self.webrender_api.notify_memory_pressure();
         }
         self.send_root_pipeline_display_list();
         Ok(())
@@ -1560,7 +1612,15 @@ impl Painter {
         }
     }
 
-    pub(crate) fn handle_new_webrender_frame_ready(&self, repaint_needed: bool) {
+    pub(crate) fn handle_new_webrender_frame_ready(&mut self, repaint_needed: bool) {
+        // 暂停期间宿主不会调用 paint，仍要消费后端发出的纹理释放通知。
+        if self.is_parked() &&
+            self.rendering_context.make_current().is_ok() &&
+            let Some(renderer) = self.webrender_renderer.as_mut()
+        {
+            self.rendering_context.prepare_for_rendering();
+            renderer.update();
+        }
         if repaint_needed {
             self.refresh_cursor()
         }
@@ -1580,8 +1640,12 @@ impl Painter {
 
     pub(crate) fn webviews_needing_repaint(&self) -> Vec<WebViewId> {
         if self.needs_repaint() {
+            // 一个共享上下文只需通知可见页面。全部隐藏时保留原来的清屏通知。
+            let notify_all = self.webview_renderers.len() == 1 ||
+                self.webview_renderers.values().all(WebViewRenderer::hidden);
             self.webview_renderers
                 .values()
+                .filter(|renderer| notify_all || !renderer.hidden())
                 .map(|webview_renderer| webview_renderer.id)
                 .collect()
         } else {

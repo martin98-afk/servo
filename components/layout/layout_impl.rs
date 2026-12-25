@@ -8,6 +8,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use accesskit::{ActionRequest, Node};
@@ -173,6 +174,9 @@ pub struct LayoutThread {
     /// Whether or not this [`LayoutImpl`]'s [`Device`] has changed since the last restyle.
     /// If it has, a restyle is pending.
     device_has_changed: bool,
+
+    /// 在并行样式遍历中记录本页面是否出现过命名锚点，局部重排不能清除此标记。
+    has_seen_anchor: AtomicBool,
 
     /// Is this the first reflow in this LayoutThread?
     have_ever_generated_display_list: Cell<bool>,
@@ -928,6 +932,7 @@ impl LayoutThread {
             image_cache: config.image_cache,
             font_context: config.font_context,
             have_added_user_agent_stylesheets: false,
+            has_seen_anchor: AtomicBool::new(false),
             have_ever_generated_display_list: Cell::new(false),
             last_display_list_was_empty: Cell::new(true),
             device_has_changed: false,
@@ -1410,6 +1415,7 @@ impl LayoutThread {
             .as_ref()
             .expect("Should not get here if there is not restyle.");
 
+        let anchors_enabled = pref!(layout_css_anchor_positioning_enabled);
         let recalc_style_traversal;
         let dirty_root;
         {
@@ -1422,7 +1428,11 @@ impl LayoutThread {
                     .dangerous_style_element()
             };
 
-            recalc_style_traversal = RecalcStyle::new(&layout_context);
+            let detect_anchors = anchors_enabled && !self.has_seen_anchor.load(Ordering::Relaxed);
+            recalc_style_traversal = RecalcStyle::new(
+                &layout_context,
+                detect_anchors.then_some(&self.has_seen_anchor),
+            );
             let token = {
                 let shared = DomTraversal::<ServoDangerousStyleElement>::shared_context(
                     &recalc_style_traversal,
@@ -1470,7 +1480,9 @@ impl LayoutThread {
             }
         };
 
-        crate::anchor::collect_anchor_names(root_node, &layout_context);
+        if anchors_enabled && self.has_seen_anchor.load(Ordering::Relaxed) {
+            crate::anchor::collect_anchor_names(root_node, &layout_context);
+        }
 
         if damage.contains(LayoutDamage::RebuildStackingContextTree) {
             self.need_new_stacking_context_tree.set(true);

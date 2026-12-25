@@ -27,3 +27,16 @@ cargo test -p servo-net --test main --offline image_cache::
 ```
 
 测试覆盖静态 SVG 缓存、动态帧采样、样式与动画属性、字体回退和超限回退。跨浏览器截图对照是诊断工具，不代表所有网站或 CSS 功能的兼容性认证。对比时需同时检查页面加载状态、资源加载和截图时的动画时间。
+
+## 内联 SVG 的缓存失效与释放
+
+DOM 子树首次插入 SVG 根时会向上标记祖先，包括影子宿主。移动已标记子树时会标记新祖先，移除后保留旧标记以免漏掉兄弟节点。普通容器属性变化时，跳过没有 SVG 根的分支。回归测试 `svg_color_after_moving_shadow_host` 核对继承颜色变化后的截图。
+
+首次栅格化前可能尚无 UUID 映射。淘汰已经解码的 SVG 时同时按图片 ID 释放对应图形树。可运行以下压力测试反复解码并淘汰包含 1,500 个矩形的 SVG 共 60 次。测量进程峰值时应直接对 Cargo 生成的测试程序运行计时工具，避免计入编译器。
+
+```sh
+cargo test --locked --offline -p servo-net --test main --no-run
+/usr/bin/time -l "$NET_TEST" --ignored --exact image_cache::svg_eviction_memory
+```
+
+其中 `NET_TEST` 是前一条命令输出的测试程序路径，`/usr/bin/time -l` 适用于 macOS。WebView 测量方法见[渲染性能、内存和 Chrome 对照](rendering-performance.md)。

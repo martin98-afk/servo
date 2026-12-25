@@ -32,6 +32,11 @@ use webrender_api::units::{DeviceIntRect, DevicePixel};
 /// management, and destruction of the rendering context and its associated
 /// resources.
 pub trait RenderingContext {
+    /// 多视图离屏嵌入可按需分配较小的纹理图集，避免每个渲染器预留大块显存。
+    fn use_compact_texture_cache(&self) -> bool {
+        false
+    }
+
     /// Prepare this [`RenderingContext`] to be rendered upon by Servo. For instance,
     /// by binding a framebuffer to the current OpenGL context.
     fn prepare_for_rendering(&self) {}
@@ -460,6 +465,10 @@ impl Drop for SoftwareRenderingContext {
 }
 
 impl RenderingContext for SoftwareRenderingContext {
+    fn use_compact_texture_cache(&self) -> bool {
+        true
+    }
+
     fn prepare_for_rendering(&self) {
         self.surfman_rendering_info.prepare_for_rendering();
     }

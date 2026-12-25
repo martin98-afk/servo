@@ -19,6 +19,7 @@ use style::values::DashedIdent;
 use style::values::computed::Inset;
 use style::values::computed::position::AnchorSide;
 use style::values::generics::position::AnchorSideKeyword;
+use style::values::specified::position::PositionAnchorKeyword;
 
 use crate::context::LayoutContext;
 use crate::dom::{NodeExt, WeakLayoutBox};
@@ -90,15 +91,28 @@ pub(crate) fn resolve_anchor_offsets(
 ) -> PhysicalSides<Option<Au>> {
     let position = style.get_position();
     PhysicalSides::new(
-        resolve_inset(context, &position.top, PhysicalSide::Top, cb_size),
-        resolve_inset(context, &position.right, PhysicalSide::Right, cb_size),
-        resolve_inset(context, &position.bottom, PhysicalSide::Bottom, cb_size),
-        resolve_inset(context, &position.left, PhysicalSide::Left, cb_size),
+        resolve_inset(context, style, &position.top, PhysicalSide::Top, cb_size),
+        resolve_inset(
+            context,
+            style,
+            &position.right,
+            PhysicalSide::Right,
+            cb_size,
+        ),
+        resolve_inset(
+            context,
+            style,
+            &position.bottom,
+            PhysicalSide::Bottom,
+            cb_size,
+        ),
+        resolve_inset(context, style, &position.left, PhysicalSide::Left, cb_size),
     )
 }
 
 fn resolve_inset(
     context: &LayoutContext,
+    style: &ComputedValues,
     inset: &Inset,
     inset_side: PhysicalSide,
     cb_size: PhysicalSize<Au>,
@@ -113,11 +127,17 @@ fn resolve_inset(
         return None;
     }
 
-    let anchor_map = context.anchor_map.lock();
-    let anchor_box = anchor_map
-        .map
-        .get(&function.target_element.value)?
-        .upgrade()?;
+    // 显式名称优先，省略时使用定位元素的 position-anchor。
+    let name = &function.target_element.value;
+    let name = if name.is_empty() {
+        let PositionAnchorKeyword::Ident(default_name) = &style.get_position_anchor().value else {
+            return None;
+        };
+        default_name
+    } else {
+        name
+    };
+    let anchor_box = context.anchor_map.lock().map.get(name)?.upgrade()?;
     let anchor_rect = anchor_box.with_base(|base| {
         base.fragments()
             .first()

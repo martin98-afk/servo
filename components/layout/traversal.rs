@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use layout_api::{
     DangerousStyleElement, DangerousStyleNode, LayoutDamage, LayoutElement, LayoutNode,
@@ -10,6 +11,7 @@ use layout_api::{
 use script::layout_dom::ServoLayoutNode;
 use style::context::{SharedStyleContext, StyleContext};
 use style::dom::{NodeInfo, TElement, TNode};
+use style::invalidation::element::restyle_hints::RestyleHint;
 use style::selector_parser::RestyleDamage;
 use style::traversal::{DomTraversal, recalc_style_at};
 
@@ -20,11 +22,18 @@ use crate::layout_root::LayoutRoot;
 
 pub struct RecalcStyle<'a> {
     context: &'a LayoutContext<'a>,
+    detect_anchors: Option<&'a AtomicBool>,
 }
 
 impl<'a> RecalcStyle<'a> {
-    pub(crate) fn new(context: &'a LayoutContext<'a>) -> Self {
-        RecalcStyle { context }
+    pub(crate) fn new(
+        context: &'a LayoutContext<'a>,
+        detect_anchors: Option<&'a AtomicBool>,
+    ) -> Self {
+        RecalcStyle {
+            context,
+            detect_anchors,
+        }
     }
 
     pub(crate) fn context(&self) -> &LayoutContext<'a> {
@@ -59,6 +68,18 @@ where
             element_data.damage = RestyleDamage::reconstruct();
         }
 
+        // 尺寸容器自身重新计算样式时，后代的容器单位和查询条件也可能改变。
+        // 仅沿脏路径经过容器时不扩大重算范围。
+        if !element_data.hint.is_empty() &&
+            element_data
+                .styles
+                .get_primary()
+                .is_some_and(|style| style.get_container_type().is_size_container_type()) &&
+            element_data.restyle_kind().is_some()
+        {
+            element_data.hint.insert(RestyleHint::RESTYLE_DESCENDANTS);
+        }
+
         recalc_style_at(
             self,
             context,
@@ -66,6 +87,18 @@ where
             &mut element_data,
             note_child,
         );
+
+        if let Some(seen) = self.detect_anchors &&
+            !element_data
+                .styles
+                .primary()
+                .get_anchor_name()
+                .value
+                .0
+                .is_empty()
+        {
+            seen.store(true, Ordering::Relaxed);
+        }
     }
 
     #[inline]

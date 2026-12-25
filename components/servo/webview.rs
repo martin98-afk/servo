@@ -558,6 +558,12 @@ impl WebView {
             .expect("BUG: invalid WebView instance");
     }
 
+    /// 显示此页并隐藏同一绘图上下文中的其他页面，适用于共享窗口的标签页。
+    /// 保留各页文档和脚本状态，不改变焦点，也不影响其他绘图上下文。
+    pub fn show_exclusively(&self) {
+        self.servo().paint().show_webview_exclusively(self.id());
+    }
+
     /// Hide this [`WebView`] within its [`RenderingContext`].
     pub fn hide(&self) {
         self.servo()

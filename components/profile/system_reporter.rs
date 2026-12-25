@@ -35,6 +35,8 @@ pub fn collect_reports(request: ReporterRequest) {
         // Virtual and physical memory usage, as reported by the OS.
         report(path!["vsize"], vsize());
         report(path!["resident"], resident());
+        #[cfg(target_os = "macos")]
+        report(path!["phys-footprint"], physical_footprint());
         report(path!["pss"], proportional_set_size());
 
         // Memory segments, as reported by the OS.
@@ -192,6 +194,24 @@ fn proportional_set_size() -> Option<usize> {
 #[cfg(not(target_os = "linux"))]
 fn proportional_set_size() -> Option<usize> {
     None
+}
+
+/// macOS 计入当前进程的实际内存压力，单位为字节，包含部分图形内存。
+#[cfg(target_os = "macos")]
+pub fn physical_footprint() -> Option<usize> {
+    let mut info = std::mem::MaybeUninit::<libc::rusage_info_v0>::uninit();
+    // SAFETY: 版本与缓冲区结构一致，只有系统写入成功后才读取结果。
+    unsafe {
+        if libc::proc_pid_rusage(
+            libc::getpid(),
+            libc::RUSAGE_INFO_V0,
+            info.as_mut_ptr().cast(),
+        ) != 0
+        {
+            return None;
+        }
+        Some(info.assume_init().ri_phys_footprint as usize)
+    }
 }
 
 #[cfg(target_os = "macos")]

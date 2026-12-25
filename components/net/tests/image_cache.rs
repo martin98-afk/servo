@@ -985,10 +985,7 @@ fn test_metadata_parsing_retries_after_failure() {
     assert_eq!(recv_metadata_messages(&receiver), vec![(13, 17)]);
 }
 
-/// 通过实际图片缓存检查 SVG 的样式计算、定时采样和纹理复用。
-fn load_svg_frame(bytes: &[u8]) -> (Arc<dyn ImageCache>, PendingImageId, pixels::RasterImage) {
-    let (cache, keys) = create_test_image_cache();
-    let url = ServoUrl::parse("https://example.org/animated.svg").unwrap();
+fn decode_svg(cache: &Arc<dyn ImageCache>, url: &ServoUrl, bytes: &[u8]) -> PendingImageId {
     let origin = mock_origin();
     let ImageCacheResult::ReadyForRequest(id) =
         cache.get_cached_image_status(url.clone(), &origin, None)
@@ -1009,13 +1006,55 @@ fn load_svg_frame(bytes: &[u8]) -> (Arc<dyn ImageCache>, PendingImageId, pixels:
         FetchResponseMsg::ProcessResponseEOF(request, Ok(()), create_timing()),
     );
     for _ in 0..500 {
+        if let Some(net_traits::image_cache::Image::Vector(image)) =
+            cache.get_image(url.clone(), origin.clone(), None)
+        {
+            assert_eq!(image.id, id);
+            return id;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    panic!("等待 SVG 解码超时")
+}
+
+#[test]
+fn test_evict_svg_before_rasterization() {
+    let (cache, _keys) = create_test_image_cache();
+    let url = ServoUrl::parse("https://example.org/unused.svg").unwrap();
+    let id = decode_svg(&cache, &url, &svg_image_bytes());
+    cache.evict_completed_image(&url, &mock_origin(), &None);
+    let size = webrender_api::units::DeviceIntSize::new(20, 10);
+    assert!(matches!(
+        cache.rasterize_vector_image(id, size, None),
+        RasterizationResult::InvalidSvgParameters
+    ));
+    assert_ne!(decode_svg(&cache, &url, &svg_image_bytes()), id);
+}
+
+#[test]
+#[ignore = "手动测量反复解码并淘汰 SVG 时的峰值内存"]
+fn svg_eviction_memory() {
+    let (cache, _keys) = create_test_image_cache();
+    let url = ServoUrl::parse("https://example.org/unused.svg").unwrap();
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">{}</svg>"#,
+        r#"<rect x="1" y="1" width="10" height="10" fill="red"/>"#.repeat(1500)
+    );
+    for _ in 0..60 {
+        decode_svg(&cache, &url, svg.as_bytes());
+        cache.evict_completed_image(&url, &mock_origin(), &None);
+    }
+}
+
+/// 通过实际图片缓存检查 SVG 的样式计算、定时采样和纹理复用。
+fn load_svg_frame(bytes: &[u8]) -> (Arc<dyn ImageCache>, PendingImageId, pixels::RasterImage) {
+    let (cache, keys) = create_test_image_cache();
+    let url = ServoUrl::parse("https://example.org/animated.svg").unwrap();
+    let id = decode_svg(&cache, &url, bytes);
+    for _ in 0..500 {
         handle_pending_key_requests(&cache, &keys);
-        if cache.get_image(url.clone(), origin.clone(), None).is_some() &&
-            let RasterizationResult::Image(frame) = cache.rasterize_vector_image(
-                id,
-                webrender_api::units::DeviceIntSize::new(20, 10),
-                None,
-            )
+        if let RasterizationResult::Image(frame) =
+            cache.rasterize_vector_image(id, webrender_api::units::DeviceIntSize::new(20, 10), None)
         {
             return (cache, id, frame);
         }

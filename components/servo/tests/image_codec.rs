@@ -173,3 +173,53 @@ fn test_svg_fallback_uses_selected_face() {
     // 常规与粗体不能复用同一字形。
     assert!(rows[2] != rows[3]);
 }
+
+#[test]
+fn svg_color_after_moving_shadow_host() {
+    let test = ServoTest::new();
+    let delegate = Rc::new(WebViewDelegateImpl::default());
+    let view = WebViewBuilder::new(test.servo(), test.rendering_context.clone())
+        .delegate(delegate.clone())
+        .url(Url::parse("data:text/html,<!doctype html><body style='margin:0'><div></div><div style='color:red'></div>").unwrap())
+        .build();
+    show_webview_and_wait_for_rendering_to_be_ready(&test, &view, &delegate);
+    common::evaluate_javascript(&test, view.clone(), r#"
+        const [oldParent, wrapper] = document.body.children;
+        const svg = '<svg style="display:block" width="20" height="20"><rect width="20" height="20" fill="currentColor"/></svg>';
+        const host = document.createElement('div');
+        host.attachShadow({mode:'open'}).innerHTML = svg;
+        oldParent.append(host);
+        wrapper.innerHTML = '<div><span></span></div>' + svg;
+        wrapper.prepend(host);
+    "#).unwrap();
+
+    // 等待异步栅格化完成，检查移动后的影子树和普通兄弟节点。
+    let check_color = |expected: [u8; 3]| {
+        let start = std::time::Instant::now();
+        loop {
+            let result = Rc::new(std::cell::RefCell::new(None));
+            let out = result.clone();
+            view.take_screenshot(None, move |image| *out.borrow_mut() = Some(image.unwrap()));
+            test.spin(|| result.borrow().is_none());
+            let image = result.take().unwrap();
+            let colors = [10, 30].map(|y| {
+                let pixel = image.get_pixel(10, y);
+                [pixel[0], pixel[1], pixel[2]]
+            });
+            if colors == [expected; 2] {
+                break;
+            }
+            if start.elapsed().as_secs() >= 3 {
+                assert_eq!(colors, [expected; 2]);
+            }
+        }
+    };
+    check_color([255, 0, 0]);
+    common::evaluate_javascript(
+        &test,
+        view.clone(),
+        "wrapper.setAttribute('style', 'color:blue')",
+    )
+    .unwrap();
+    check_color([0, 0, 255]);
+}
