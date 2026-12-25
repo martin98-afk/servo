@@ -2,7 +2,7 @@
 
 ## 2026-12-26
 
-本轮以 `91b6a6432` 为共同基点，在本地 `e9dca6eff` 上合入官方 `957ca1b71`。其中 8 个补丁此前已经单独引入。后续同步可从合并提交的第二父提交核对上游进度。
+本轮以 `91b6a6432` 为共同基点，在本地 `e9dca6eff` 上合入官方 `957ca1b71`，随后同步至 `0528e6efb`。其中 8 个补丁此前已经单独引入。后续同步可从合并提交的第二父提交核对上游进度。
 
 ### 本地行为与回归用例
 
@@ -12,6 +12,7 @@
 | Service Worker | 支持 `updatefound` 和 `InstallEvent`。工作线程执行脚本后只派发一次安装事件，等待 `waitUntil` 完成后再通知管理器。保留本地 FetchEvent 处理和网络回退。 | `test_service_worker_install_once` 在测试内开启 Service Worker 和 IndexedDB |
 | 图像 | 保留本地 XML 属性转义、SVG 动画采样与中文字体回退。 | [外部 SVG 图片](components/svg-images.md) |
 | WebGL | 交换缓冲区后恢复读写帧缓冲绑定，保留矩阵属性与阴影采样器校验。 | `test_webgl2_matrix_attribute_and_shadow_sampler` |
+| Canvas | vello_cpu 的 `clearRect` 仅应用当前变换，避免上一次绘制的变换导致局部清除错位。 | WPT 的 `2d.clearRect.transform.partial`，覆盖普通画布、离屏画布和 Worker |
 | 布局与输入 | 保留本地 Stylo 版本、容器查询长度单位、沙箱内指针锁定和滑块默认动作。 | `container_query`、`pointer_lock`、`input_range` |
 
 ### 构建
