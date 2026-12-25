@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use embedder_traits::ScreenshotCaptureError;
-use euclid::{Point2D, Size2D};
+use euclid::Point2D;
 use image::RgbaImage;
 use log::error;
 use rustc_hash::FxHashMap;
@@ -72,9 +72,8 @@ impl ScreenshotTaker {
         }
     }
 
-    /// Fails the pending requests for the removed `WebView` with `webview_id`, which would
-    /// otherwise never be answered.
-    pub(crate) fn fail_requests_for_removed_webview(&self, webview_id: WebViewId) {
+    /// 页面关闭或退出共享画布时，待处理的截图不能再等待该页重绘。
+    pub(crate) fn fail_requests(&self, webview_id: WebViewId, error: ScreenshotCaptureError) {
         for screenshot_request in self
             .requests
             .borrow_mut()
@@ -82,9 +81,10 @@ impl ScreenshotTaker {
                 screenshot_request.webview_id == webview_id
             })
         {
-            self.pending_callbacks.borrow_mut().push(Box::new(move || {
-                (screenshot_request.callback)(Err(ScreenshotCaptureError::WebViewDoesNotExist))
-            }));
+            let error = error.clone();
+            self.pending_callbacks
+                .borrow_mut()
+                .push(Box::new(move || (screenshot_request.callback)(Err(error))));
         }
     }
 
@@ -207,29 +207,32 @@ impl ScreenshotTaker {
                     return None;
                 };
 
-                let viewport_rect = webview_renderer.rect.to_i32();
-                let viewport_size = viewport_rect.size();
-                let rect = screenshot_request.rect.map_or(viewport_rect, |rect| {
-                    // We need to convert to the bottom-left origin coordinate
-                    // system used by OpenGL
-                    // If dpi > 1, y can be computed to be -1 due to rounding issue, resulting in panic.
-                    // https://github.com/servo/servo/issues/39306#issuecomment-3342204869
-                    let x = rect.min.x as i32;
-                    let y = 0.max(
-                        (viewport_size.height as f32 - rect.min.y - rect.size().height) as i32,
-                    );
-                    let w = (rect.size().width as i32).min(viewport_size.width - x);
-                    let h = (rect.size().height as i32).min(viewport_size.height - y);
-
-                    DeviceIntRect::from_origin_and_size(Point2D::new(x, y), Size2D::new(w, h))
-                });
-                if let Err(error) = renderer.rendering_context.make_current() {
-                    error!("Failed to make the rendering context current: {error:?}");
-                }
-                let result = renderer
-                    .rendering_context
-                    .read_to_image(rect)
-                    .ok_or(ScreenshotCaptureError::CouldNotReadImage);
+                let region = webview_renderer.rect.round().to_i32();
+                let result = (|| {
+                    if renderer.partitioned && webview_renderer.hidden() {
+                        return None;
+                    }
+                    // 屏幕左上角为原点，OpenGL 从左下角读回。先裁剪局部坐标，
+                    // 再转到共享画布，以免越界截图读取其他页面的像素。
+                    let local = DeviceIntRect::from_size(region.size());
+                    let crop = match screenshot_request.rect {
+                        None => local,
+                        Some(requested) => local.to_f32().intersection(&requested)?.to_i32(),
+                    };
+                    if crop.is_empty() {
+                        return None;
+                    }
+                    let x = region.min.x + crop.min.x;
+                    let y =
+                        renderer.rendering_context.size().height as i32 - region.min.y - crop.max.y;
+                    let rect = DeviceIntRect::from_origin_and_size(Point2D::new(x, y), crop.size());
+                    if let Err(error) = renderer.rendering_context.make_current() {
+                        error!("无法切换截图绘图上下文: {error:?}");
+                        return None;
+                    }
+                    renderer.rendering_context.read_to_image(rect)
+                })()
+                .ok_or(ScreenshotCaptureError::CouldNotReadImage);
                 self.pending_callbacks
                     .borrow_mut()
                     .push(Box::new(move || callback(result)));

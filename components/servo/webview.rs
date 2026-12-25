@@ -129,6 +129,8 @@ pub(crate) struct WebViewInner {
     /// which could cause re-entrant `RefCell` borrows. See
     /// [`WebView::note_accessibility_viewport_changed()`].
     accessibility_viewport_changed: Cell<bool>,
+    /// 回调可能在绘图期间查询尺寸，避免再次借用绘图器。
+    viewport_region: Cell<Option<DeviceIntRect>>,
     rendering_context: Rc<dyn RenderingContext>,
     user_content_manager: Option<Rc<UserContentManager>>,
     hidpi_scale_factor: Scale<f32, DeviceIndependentPixel, DevicePixel>,
@@ -172,6 +174,7 @@ impl WebView {
             id,
             servo: servo.clone(),
             rendering_context: builder.rendering_context,
+            viewport_region: Cell::new(None),
             delegate: builder.delegate,
             clipboard_delegate: builder
                 .clipboard_delegate
@@ -505,17 +508,44 @@ impl WebView {
         self.delegate().notify_animating_changed(self, new_value);
     }
 
-    /// The size of this [`WebView`]'s [`RenderingContext`].
+    /// 当前页面区域在绘图上下文中的物理像素坐标，原点在左上角。未分配区域时为空。
+    pub fn viewport_rect(&self) -> DeviceIntRect {
+        let inner = self.inner();
+        inner
+            .viewport_region
+            .get()
+            .unwrap_or_else(|| DeviceIntRect::from_size(inner.rendering_context.size2d().to_i32()))
+    }
+
+    /// 页面自身的物理尺寸，独立于共享画布的总尺寸。
     pub fn size(&self) -> DeviceSize {
-        self.inner().rendering_context.size2d().to_f32()
+        self.viewport_rect().size().to_f32()
+    }
+
+    /// 一次指定共享画布的尺寸和所有可见页面的物理像素区域。页面必须共用绘图上下文，
+    /// 区域互不重叠。隐藏页可省略，重新显示前要分配区域。输入和截图使用页面局部坐标。
+    pub fn set_shared_viewports(
+        size: PhysicalSize<u32>,
+        views: &[(&WebView, DeviceIntRect)],
+    ) -> Result<(), crate::SharedViewportError> {
+        let (first, _) = views.first().ok_or(crate::SharedViewportError::Empty)?;
+        let context = first.rendering_context();
+        let mut layout = Vec::with_capacity(views.len());
+        for (view, rect) in views {
+            if !Rc::ptr_eq(&context, &view.rendering_context()) {
+                return Err(crate::SharedViewportError::DifferentContext);
+            }
+            layout.push((view.id(), *rect));
+        }
+        first.servo().paint().set_shared_viewports(size, &layout)
     }
 
     /// Request that the given [`WebView`]'s [`RenderingContext`] be resized. Note that the
     /// minimum size for a WebView is 1 pixel by 1 pixel so any requested size will be
     /// clamped by that value.
     ///
-    /// This will also resize any other [`WebView`] using the same [`RenderingContext`]. A
-    /// [`WebView`] is always as big as its [`RenderingContext`].
+    /// 此调用将共享上下文的所有页面恢复到整幅画布。分区模式下请使用
+    /// [`Self::set_shared_viewports`] 同时更新画布和各页区域。
     pub fn resize(&self, new_size: PhysicalSize<u32>) {
         let new_size = PhysicalSize {
             width: new_size.width.max(MINIMUM_WEBVIEW_SIZE.width as u32),
@@ -1178,6 +1208,12 @@ impl WebViewTrait for ServoRendererWebView {
     fn set_animating(&self, new_value: bool) {
         if let Some(webview) = WebView::from_weak_handle(&self.weak_handle) {
             webview.set_animating(new_value);
+        }
+    }
+
+    fn set_viewport_region(&self, region: Option<DeviceIntRect>) {
+        if let Some(webview) = WebView::from_weak_handle(&self.weak_handle) {
+            webview.inner().viewport_region.set(region);
         }
     }
 

@@ -38,7 +38,7 @@ use servo_base::generic_channel::{
     self, GenericCallback, GenericReceiver, GenericSender, GenericSharedMemory, SendError,
 };
 pub use webrender_api::ExternalImageSource;
-use webrender_api::units::{DevicePixel, LayoutVector2D, TexelRect};
+use webrender_api::units::{DeviceIntRect, DevicePixel, LayoutVector2D, TexelRect};
 use webrender_api::{
     BuiltDisplayList, BuiltDisplayListDescriptor, ExternalImage, ExternalImageData,
     ExternalImageHandler, ExternalImageId, ExternalScrollId, FontInstanceKey, FontInstanceOptions,
@@ -779,6 +779,8 @@ pub trait WebViewTrait {
     fn id(&self) -> WebViewId;
     fn screen_geometry(&self) -> Option<ScreenGeometry>;
     fn set_animating(&self, new_value: bool);
+    /// 更新嵌入层的视口缓存。整幅画布用 None，等待分区用空矩形。
+    fn set_viewport_region(&self, _region: Option<DeviceIntRect>) {}
     /// Notify the embedding layer that this `WebView`'s viewport geometry changed — its size, page
     /// or pinch zoom, or HiDPI scale — so it can refresh geometry, such as the accessibility root
     /// node, that the embedder derives from the viewport rather than from a pipeline update.

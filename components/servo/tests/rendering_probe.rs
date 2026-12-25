@@ -117,7 +117,18 @@ fn webview_footprint() {
     };
     settle();
     sample("engine", 0);
-    let shared = number("VIEW_SHARED", 0) == 1;
+    let tiled = number("VIEW_TILED", 0) == 1;
+    let synchronous = number("VIEW_SYNC", 0) == 1;
+    if tiled {
+        let mode = if synchronous { "tiled_sync" } else { "tiled" };
+        println!("VIEW_MODE={mode}");
+        assert!(
+            size.height
+                .checked_mul(count)
+                .is_some_and(|height| height <= i32::MAX as u32)
+        );
+    }
+    let shared = tiled || number("VIEW_SHARED", 0) == 1;
     let url = Url::parse(concat!(
         "data:text/html,<!doctype html><body style='margin:0'>",
         "<div style='padding:12px'>Servo 渲染测试</div>"
@@ -137,6 +148,10 @@ fn webview_footprint() {
         for index in 1..=count {
             let context = if shared && let Some((_, context)) = active.last() {
                 context.clone()
+            } else if tiled {
+                Rc::new(
+                    SoftwareRenderingContext::new_for_compositing(PhysicalSize::new(1, 1)).unwrap(),
+                )
             } else {
                 Rc::new(SoftwareRenderingContext::new(PhysicalSize::new(1, 1)).unwrap())
             };
@@ -147,12 +162,39 @@ fn webview_footprint() {
                 .delegate(delegate.clone())
                 .url(url.clone())
                 .build();
-            if shared {
-                view.show_exclusively();
+            if tiled {
+                let views: Vec<_> = active
+                    .iter()
+                    .map(|(v, _)| v)
+                    .chain(std::iter::once(&view))
+                    .enumerate()
+                    .map(|(i, v)| {
+                        let top = i as i32 * size.height as i32;
+                        let rect = servo::DeviceIntRect::from_origin_and_size(
+                            servo::DeviceIntPoint::new(0, top),
+                            servo::DeviceIntSize::new(size.width as i32, size.height as i32),
+                        );
+                        (v, rect)
+                    })
+                    .collect();
+                servo::WebView::set_shared_viewports(
+                    PhysicalSize::new(size.width, size.height * index),
+                    &views,
+                )
+                .unwrap();
+            } else {
+                if shared {
+                    view.show_exclusively();
+                }
+                view.resize(size);
             }
-            view.resize(size);
+            let background = if tiled {
+                format!("rgb({},64,32)", index % 255)
+            } else {
+                "green".to_owned()
+            };
             let script = format!(
-                "document.body.style.background = 'green'; \
+                "document.body.style.background = '{background}'; \
                  const row = '<section><b>Servo {index}</b> 中文渲染测试</section>'; \
                  document.body.insertAdjacentHTML('beforeend', row.repeat({rows}))"
             );
@@ -162,12 +204,41 @@ fn webview_footprint() {
             assert!(delegate.0.get());
             settle();
             sample("loaded", index);
+            let mut last_surface = None;
             for _ in 0..2 {
                 context.make_current().unwrap();
                 context.prepare_for_rendering();
                 view.paint();
                 context.prepare_for_rendering();
-                context.present_iosurface().unwrap();
+                if tiled {
+                    // 每次合成确认所有页面都仍然可见，避免把隐藏页计入同屏指标。
+                    for page in 1..=index {
+                        let y = (index - page) * size.height;
+                        let rect = servo::DeviceIntRect::from_origin_and_size(
+                            servo::DeviceIntPoint::new(size.width as i32 - 1, y as i32),
+                            servo::DeviceIntSize::new(1, 1),
+                        );
+                        let pixel = context.read_to_image(rect).unwrap();
+                        assert_eq!(&pixel.get_pixel(0, 0).0[..3], &[(page % 255) as u8, 64, 32]);
+                    }
+                }
+                if synchronous {
+                    context
+                        .with_current_iosurface(|surface| {
+                            assert_eq!(surface.0.width(), size.width as usize);
+                            assert_eq!(
+                                surface.0.height(),
+                                (size.height * if tiled { index } else { 1 }) as usize
+                            );
+                            let id = surface.0.id();
+                            if let Some(last) = last_surface.replace(id) {
+                                assert_eq!(last, id);
+                            }
+                        })
+                        .unwrap();
+                } else {
+                    context.present_iosurface().unwrap();
+                }
             }
             settle();
             let bytes = sample("paint", index);
@@ -182,6 +253,37 @@ fn webview_footprint() {
                 }
             }
             active.push((view, context));
+        }
+        let frames = number("VIEW_COMPOSITES", 0);
+        if frames > 0 {
+            // 只测已就绪的静态场景。共享画布合成一次，独立画布各合成一次。
+            let outputs = if shared {
+                &active[active.len() - 1..]
+            } else {
+                &active[..]
+            };
+            let mut timings = Vec::new();
+            for frame in 0..frames + 8 {
+                let start = Instant::now();
+                for (view, context) in outputs {
+                    view.paint();
+                    if synchronous {
+                        context.with_current_iosurface(|_| {}).unwrap();
+                    } else {
+                        context.present_iosurface().unwrap();
+                    }
+                }
+                if frame >= 8 {
+                    timings.push(start.elapsed().as_micros());
+                }
+            }
+            timings.sort_unstable();
+            let percentile = |p: usize| timings[(timings.len() * p).div_ceil(100) - 1];
+            println!(
+                "COMPOSITE_US frames={frames} p50={} p95={}",
+                percentile(50),
+                percentile(95)
+            );
         }
         for (view, context) in &active {
             context.make_current().unwrap();

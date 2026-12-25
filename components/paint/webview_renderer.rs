@@ -82,6 +82,14 @@ pub(crate) enum PinchZoomResult {
     DidNotPinchZoom,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ViewportMode {
+    Full,
+    Region,
+    // 页面等待分区时保留旧布局，但不能绘制或接收命中测试。
+    Waiting,
+}
+
 /// A renderer for a libservo `WebView`. This is essentially the [`ServoRenderer`]'s interface to a
 /// libservo `WebView`, but the code here cannot depend on libservo in order to prevent circular
 /// dependencies, which is why we store a `dyn WebViewTrait` here instead of the `WebView` itself.
@@ -96,6 +104,7 @@ pub(crate) struct WebViewRenderer {
     pub root_pipeline_id: Option<PipelineId>,
     /// The rectangle of the [`WebView`] in device pixels, which is the viewport.
     pub rect: DeviceRect,
+    viewport_mode: ViewportMode,
     /// Tracks details about each active pipeline that `Paint` knows about.
     pub pipelines: FxHashMap<PipelineId, PipelineDetails>,
     /// Pending scroll/zoom events.
@@ -164,6 +173,7 @@ impl WebViewRenderer {
             pinch_zoom: PinchZoom::new(rect),
             hidpi_scale_factor: Scale::new(hidpi_scale_factor.0),
             hidden: false,
+            viewport_mode: ViewportMode::Full,
             animating: false,
             viewport_description: Default::default(),
             screen_size: viewport_details.device_size,
@@ -174,12 +184,30 @@ impl WebViewRenderer {
         }
     }
 
-    fn hit_test(&self, webrender_api: &RenderApi, point: DevicePoint) -> Vec<PaintHitTestResult> {
-        Painter::hit_test_at_point_with_api_and_document(
+    pub(crate) fn hit_test(
+        &self,
+        webrender_api: &RenderApi,
+        point: DevicePoint,
+    ) -> Vec<PaintHitTestResult> {
+        if self.viewport_mode == ViewportMode::Full {
+            return Painter::hit_test_at_point_with_api_and_document(
+                webrender_api,
+                self.webrender_document,
+                point,
+            );
+        }
+        let world = point + self.rect.min.to_vector();
+        if self.hidden() || !self.rect.contains(world) {
+            return Vec::new();
+        }
+        let mut hits = Painter::hit_test_at_point_with_api_and_document(
             webrender_api,
             self.webrender_document,
-            point,
-        )
+            world,
+        );
+        // 异步换位期间旧显示列表可能仍在使用，不能将输入转给相邻文档。
+        hits.retain(|hit| self.pipelines.contains_key(&hit.pipeline_id));
+        hits
     }
 
     pub(crate) fn animation_callbacks_running(&self) -> bool {
@@ -194,8 +222,12 @@ impl WebViewRenderer {
         self.animating && !self.hidden()
     }
 
+    pub(crate) fn needs_viewport(&self) -> bool {
+        !self.hidden
+    }
+
     pub(crate) fn hidden(&self) -> bool {
-        self.hidden
+        self.hidden || self.viewport_mode == ViewportMode::Waiting
     }
 
     /// Set whether this [`WebViewRenderer`] is in the hidden state or not. Return `true` if the
@@ -1163,15 +1195,28 @@ impl WebViewRenderer {
         true
     }
 
-    /// Set the `rect` for this renderer, returning `true` if the value actually changed.
-    pub(crate) fn set_rect(&mut self, new_rect: DeviceRect) -> bool {
-        let old_rect = std::mem::replace(&mut self.rect, new_rect);
-        if old_rect.size() != self.rect.size() {
+    pub(crate) fn set_viewport(&mut self, mode: ViewportMode, rect: DeviceRect) -> bool {
+        if self.viewport_mode == mode && self.rect == rect {
+            return false;
+        }
+        let was_hidden = self.hidden();
+        self.viewport_mode = mode;
+        let old_rect = std::mem::replace(&mut self.rect, rect);
+        self.webview.set_viewport_region(match mode {
+            ViewportMode::Full => None,
+            ViewportMode::Waiting => Some(DeviceRect::zero().to_i32()),
+            ViewportMode::Region => Some(rect.to_i32()),
+        });
+        if old_rect.size() != rect.size() {
             self.send_window_size_message();
-            self.pinch_zoom.resize_unscaled_viewport(new_rect);
+            self.pinch_zoom.resize_unscaled_viewport(rect);
             self.send_pinch_zoom_infos_to_script();
         }
-        old_rect != self.rect
+        if was_hidden != self.hidden() {
+            self.update_animation_state();
+        }
+        self.webview.notify_viewport_updated();
+        true
     }
 
     pub fn set_viewport_description(&mut self, viewport_description: ViewportDescription) {

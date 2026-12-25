@@ -133,10 +133,18 @@ impl SurfmanRenderingContext {
         shared_device: Rc<RefCell<Device>>,
         refresh_driver: Option<Rc<dyn RefreshDriver>>,
     ) -> Result<Self, Error> {
+        let flags = ContextAttributeFlags::ALPHA |
+            ContextAttributeFlags::DEPTH |
+            ContextAttributeFlags::STENCIL;
+        Self::with_attributes(shared_device, refresh_driver, flags)
+    }
+
+    fn with_attributes(
+        shared_device: Rc<RefCell<Device>>,
+        refresh_driver: Option<Rc<dyn RefreshDriver>>,
+        flags: ContextAttributeFlags,
+    ) -> Result<Self, Error> {
         let device = shared_device.borrow();
-        let flags = ContextAttributeFlags::ALPHA
-            | ContextAttributeFlags::DEPTH
-            | ContextAttributeFlags::STENCIL;
         let gl_api = device.gl_api();
         let version = match &gl_api {
             GLApi::GLES => surfman::GLVersion { major: 3, minor: 0 },
@@ -340,6 +348,34 @@ pub enum SharedSurface {
 }
 
 impl SoftwareRenderingContext {
+    /// 同步读取当前 IOSurface，不交换缓冲。只适用于能在回调返回前完成所有
+    /// GPU 读取的消费者。回调中不得重新进入此上下文，也不能异步持有帧。
+    /// 异步消费者请使用 present_iosurface 并等待回执。
+    #[cfg(target_os = "macos")]
+    pub fn with_current_iosurface(
+        &self,
+        consume: impl FnOnce(&surfman::cgl::surface::NativeSurface),
+    ) -> Result<(), Error> {
+        let info = &self.surfman_rendering_info;
+        info.make_current()?;
+        info.gleam_gl.finish();
+        let device = info.device.borrow();
+        let mut context = info.context.borrow_mut();
+        let surface = device
+            .unbind_surface_from_context(&mut context)?
+            .ok_or(Error::Failed)?;
+        let native = device.native_surface(&surface);
+        // 先恢复交换链的附件，再执行外部回调。即使回调异常，原表面仍已绑定。
+        device
+            .bind_surface_to_context(&mut context, surface)
+            .map_err(|(err, mut surface)| {
+                let _ = device.destroy_surface(&mut context, &mut surface);
+                err
+            })?;
+        consume(&native);
+        Ok(())
+    }
+
     /// 交换绘制缓冲并导出前缓冲的 IOSurface。调用方须在消费者完成读取后
     /// 才能再次交换缓冲。持有原生引用只保证对象存活，不会阻止交换链复用。
     #[cfg(target_os = "macos")]
@@ -394,6 +430,20 @@ impl SoftwareRenderingContext {
 
     pub fn new(size: PhysicalSize<u32>) -> Result<Self, Error> {
         Self::new_offscreen(size, None, false)
+    }
+
+    /// 仅供 WebRender 最终合成使用。中间渲染目标仍由 WebRender 自行分配。
+    /// 宿主需要在默认帧缓冲上使用深度或模板测试时，应继续使用 new。
+    pub fn new_for_compositing(size: PhysicalSize<u32>) -> Result<Self, Error> {
+        if size.width == 0 || size.height == 0 || size.width.max(size.height) > i32::MAX as u32 {
+            return Err(Error::Failed);
+        }
+        let connection = Connection::new()?;
+        let adapter = connection.create_software_adapter()?;
+        let device = Rc::new(RefCell::new(connection.create_device(&adapter)?));
+        let info =
+            SurfmanRenderingContext::with_attributes(device, None, ContextAttributeFlags::ALPHA)?;
+        Self::with_rendering_info(size, info)
     }
 
     /// Use the hardware adapter for an offscreen surface with the same readback
@@ -491,12 +541,13 @@ impl RenderingContext for SoftwareRenderingContext {
             return;
         }
 
-        self.size.set(size);
-
         let device = &mut self.surfman_rendering_info.device.borrow_mut();
         let context = &mut self.surfman_rendering_info.context.borrow_mut();
-        let size = Size2D::new(size.width as i32, size.height as i32);
-        let _ = self.swap_chain.resize(device, context, size);
+        let dimensions = Size2D::new(size.width as i32, size.height as i32);
+        match self.swap_chain.resize(device, context, dimensions) {
+            Ok(()) => self.size.set(size),
+            Err(error) => warn!("调整交换链尺寸失败 {error:?}"),
+        }
     }
 
     #[servo_tracing::instrument(skip_all, name = "SoftwareRenderingContext::present")]

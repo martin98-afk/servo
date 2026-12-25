@@ -45,8 +45,8 @@ use webrender::{
     SceneBuilderHooks, ShaderPrecacheFlags, Transaction, UploadMethod,
 };
 use webrender_api::units::{
-    DevicePixel, DevicePoint, LayoutPoint, LayoutRect, LayoutSize, LayoutTransform, LayoutVector2D,
-    WorldPoint,
+    DeviceIntRect, DevicePixel, DevicePoint, LayoutPoint, LayoutRect, LayoutSize, LayoutTransform,
+    LayoutVector2D, WorldPoint,
 };
 use webrender_api::{
     self, BuiltDisplayList, BuiltDisplayListDescriptor, ColorF, DirtyRect, DisplayListPayload,
@@ -58,7 +58,6 @@ use webrender_api::{
 };
 use wr_malloc_size_of::MallocSizeOfOps;
 
-use crate::Paint;
 use crate::paint::{RepaintReason, WebRenderDebugOption};
 use crate::refresh_driver::{AnimationRefreshDriverObserver, BaseRefreshDriver};
 use crate::render_notifier::RenderNotifier;
@@ -66,7 +65,10 @@ use crate::screenshot::ScreenshotTaker;
 use crate::web_content_animation::WebContentAnimator;
 #[cfg(feature = "webgl")]
 use crate::webrender_external_images::WebGLExternalImages;
-use crate::webview_renderer::{PinchZoomResult, ScrollResult, UnknownWebView, WebViewRenderer};
+use crate::webview_renderer::{
+    PinchZoomResult, ScrollResult, UnknownWebView, ViewportMode, WebViewRenderer,
+};
+use crate::{Paint, SharedViewportError};
 
 /// A [`Painter`] is responsible for all of the painting to a particular [`RenderingContext`].
 /// This holds all of the WebRender specific data structures and state necessary for painting
@@ -78,6 +80,8 @@ use crate::webview_renderer::{PinchZoomResult, ScrollResult, UnknownWebView, Web
 /// other [`Painter`]s. It's up to the embedder to decide which [`RefreshDriver`]s are associated
 /// with a particular [`RenderingContext`].
 pub(crate) struct Painter {
+    /// 分区时每个页面拥有独立视口，共享同一份根显示列表。
+    pub(crate) partitioned: bool,
     /// The [`RenderingContext`] instance that webrender targets, which is the viewport.
     pub(crate) rendering_context: Rc<dyn RenderingContext>,
 
@@ -113,7 +117,7 @@ pub(crate) struct Painter {
 
     /// The last position in the rendered view that the mouse moved over. This becomes `None`
     /// when the mouse leaves the rendered view.
-    pub(crate) last_mouse_move_position: Option<DevicePoint>,
+    pub(crate) last_mouse_move_position: Option<(WebViewId, DevicePoint)>,
 
     /// A [`ScreenshotTaker`] responsible for handling all screenshot requests.
     pub(crate) screenshot_taker: ScreenshotTaker,
@@ -308,6 +312,7 @@ impl Painter {
         info!("Running on {gl_renderer} with OpenGL version {gl_version}");
 
         let painter = Painter {
+            partitioned: false,
             painter_id,
             embedder_to_constellation_sender,
             webview_renderers: Default::default(),
@@ -734,8 +739,16 @@ impl Painter {
             let hidpi_scale = webview_renderer
                 .device_pixels_per_page_pixel_not_including_pinch_zoom()
                 .get();
+            // 先在画布坐标裁剪和定位，再应用页面自身的缩放，避免缩放移动分区边界。
+            let region = LayoutRect::from_untyped(&webview_renderer.rect.to_untyped());
+            let clip_chain_id = if self.partitioned {
+                let clip = builder.define_clip_rect(root_reference_frame, region);
+                builder.define_clip_chain(Some(clip_chain_id), [clip])
+            } else {
+                clip_chain_id
+            };
             let hidpi_scale_reference_frame = builder.push_reference_frame(
-                LayoutPoint::zero(),
+                region.min,
                 root_reference_frame,
                 TransformStyle::Flat,
                 PropertyBinding::Value(LayoutTransform::scale(hidpi_scale, hidpi_scale, 1.0)),
@@ -762,11 +775,10 @@ impl Painter {
                 },
             );
 
-            let scaled_webview_rect = webview_renderer.rect /
-                webview_renderer.device_pixels_per_page_pixel_not_including_pinch_zoom();
+            let scaled_webview_rect = LayoutRect::from_size(region.size() / hidpi_scale);
             builder.push_iframe(
-                LayoutRect::from_untyped(&scaled_webview_rect.to_untyped()),
-                LayoutRect::from_untyped(&scaled_webview_rect.to_untyped()),
+                scaled_webview_rect,
+                scaled_webview_rect,
                 &SpaceAndClipInfo {
                     spatial_id: webview_reference_frame,
                     clip_chain_id,
@@ -1353,7 +1365,8 @@ impl Painter {
         viewport_details: ViewportDetails,
     ) {
         let property_binding_key = self.generate_property_binding_key();
-        self.webview_renderers
+        let renderer = self
+            .webview_renderers
             .entry(webview.id())
             .or_insert(WebViewRenderer::new(
                 webview,
@@ -1363,11 +1376,14 @@ impl Painter {
                 self.webrender_document,
                 property_binding_key,
             ));
+        if self.partitioned {
+            renderer.set_viewport(ViewportMode::Waiting, renderer.rect);
+        }
     }
 
     pub(crate) fn remove_webview(&mut self, webview_id: WebViewId) {
         self.screenshot_taker
-            .fail_requests_for_removed_webview(webview_id);
+            .fail_requests(webview_id, ScreenshotCaptureError::WebViewDoesNotExist);
         let Some(webview_renderer) = self.webview_renderers.remove(&webview_id) else {
             warn!("Tried removing unknown WebView: {webview_id:?}");
             return;
@@ -1392,6 +1408,10 @@ impl Painter {
         let mut changed = false;
         for (other, renderer) in &mut self.webview_renderers {
             changed |= renderer.set_hidden(*other != id);
+            if self.partitioned && *other != id {
+                self.screenshot_taker
+                    .fail_requests(*other, ScreenshotCaptureError::CouldNotReadImage);
+            }
         }
         if changed {
             self.send_root_pipeline_display_list();
@@ -1415,6 +1435,10 @@ impl Painter {
         };
         if !webview_renderer.set_hidden(hidden) {
             return Ok(());
+        }
+        if self.partitioned && hidden {
+            self.screenshot_taker
+                .fail_requests(webview_id, ScreenshotCaptureError::CouldNotReadImage);
         }
         // 宿主已将全部页面隐藏并收缩交换链，恢复时会重新提交显示列表。
         if hidden && self.is_parked() {
@@ -1452,29 +1476,93 @@ impl Painter {
         webview_renderer.set_screen_size(new_size);
     }
 
-    pub(crate) fn resize_rendering_context(&mut self, new_size: PhysicalSize<u32>) {
-        if self.rendering_context.size() == new_size {
-            return;
+    pub(crate) fn set_shared_viewports(
+        &mut self,
+        size: PhysicalSize<u32>,
+        layout: &[(WebViewId, DeviceIntRect)],
+    ) -> Result<(), SharedViewportError> {
+        let max = self
+            .webrender_renderer
+            .as_ref()
+            .ok_or(SharedViewportError::ContextUnavailable)?
+            .get_max_texture_size() as u32;
+        if size.width > max || size.height > max {
+            return Err(SharedViewportError::SurfaceTooLarge);
         }
-
-        if let Err(error) = self.rendering_context.make_current() {
-            error!("Failed to make the rendering context current: {error:?}");
+        let bounds = DeviceIntRect::from_size(Size2D::new(size.width as i32, size.height as i32));
+        let mut regions = FxHashMap::default();
+        for &(id, rect) in layout {
+            if !self.webview_renderers.contains_key(&id) {
+                return Err(SharedViewportError::DifferentContext);
+            }
+            if rect.is_empty() || !bounds.contains_box(&rect) {
+                return Err(SharedViewportError::InvalidBounds);
+            }
+            if regions.contains_key(&id) {
+                return Err(SharedViewportError::DuplicateView);
+            }
+            if regions.values().any(|other| rect.intersects(other)) {
+                return Err(SharedViewportError::Overlap);
+            }
+            regions.insert(id, rect);
         }
-        self.rendering_context.resize(new_size);
-
-        let new_size = Size2D::new(new_size.width as f32, new_size.height as f32);
-        let new_viewport_rect = Rect::from(new_size).to_box2d();
-        for webview_renderer in self.webview_renderers.values_mut() {
-            webview_renderer.set_rect(new_viewport_rect);
-            webview_renderer.webview.notify_viewport_updated();
+        if self
+            .webview_renderers
+            .iter()
+            .any(|(id, view)| view.needs_viewport() && !regions.contains_key(id))
+        {
+            return Err(SharedViewportError::MissingView);
         }
+        self.apply_viewports(size, Some(&regions))
+    }
 
+    pub(crate) fn resize_rendering_context(&mut self, size: PhysicalSize<u32>) {
+        if self.apply_viewports(size, None).is_err() {
+            error!("无法调整绘图上下文尺寸");
+        }
+    }
+
+    fn apply_viewports(
+        &mut self,
+        size: PhysicalSize<u32>,
+        regions: Option<&FxHashMap<WebViewId, DeviceIntRect>>,
+    ) -> Result<(), SharedViewportError> {
+        let resized = self.rendering_context.size() != size;
+        if !resized && !self.partitioned && regions.is_none() {
+            return Ok(());
+        }
         let mut transaction = Transaction::new();
-        transaction.set_document_view(new_viewport_rect.to_i32());
-        self.send_transaction(transaction);
-
-        self.send_root_pipeline_display_list();
-        self.set_needs_repaint(RepaintReason::Resize);
+        let bounds = Rect::from(Size2D::new(size.width as f32, size.height as f32)).to_box2d();
+        if resized {
+            self.rendering_context
+                .make_current()
+                .map_err(|_| SharedViewportError::ContextUnavailable)?;
+            self.rendering_context.resize(size);
+            if self.rendering_context.size() != size {
+                return Err(SharedViewportError::ContextUnavailable);
+            }
+            transaction.set_document_view(bounds.to_i32());
+        }
+        let mut changed = resized || self.partitioned != regions.is_some();
+        self.partitioned = regions.is_some();
+        for (id, renderer) in &mut self.webview_renderers {
+            let (mode, rect) = match regions {
+                None => (ViewportMode::Full, bounds),
+                Some(layout) => match layout.get(id) {
+                    Some(rect) => (ViewportMode::Region, rect.to_f32()),
+                    // 隐藏页面可移出画布，保留其布局、滚动位置与脚本状态。
+                    None => (ViewportMode::Waiting, renderer.rect),
+                },
+            };
+            changed |= renderer.set_viewport(mode, rect);
+        }
+        if changed {
+            self.send_root_pipeline_display_list_in_transaction(&mut transaction);
+            self.generate_frame(&mut transaction, RenderReasons::SCENE);
+            self.send_transaction(transaction);
+            self.set_needs_repaint(RepaintReason::Resize);
+        }
+        Ok(())
     }
 
     pub(crate) fn set_page_zoom(&mut self, webview_id: WebViewId, new_zoom: f32) {
@@ -1507,11 +1595,16 @@ impl Painter {
                             let event_point = event
                                 .point
                                 .as_device_point(webview_renderer.device_pixels_per_page_pixel());
-                            self.last_mouse_move_position = Some(event_point);
+                            self.last_mouse_move_position = Some((webview_id, event_point));
                         }
                     },
                     InputEvent::MouseLeftViewport(_) => {
-                        self.last_mouse_move_position = None;
+                        if self
+                            .last_mouse_move_position
+                            .is_some_and(|(id, _)| id == webview_id)
+                        {
+                            self.last_mouse_move_position = None;
+                        }
                     },
                     _ => {},
                 }
@@ -1572,6 +1665,11 @@ impl Painter {
         let rect = rect.map(|rect| rect.as_device_rect(webview.device_pixels_per_page_pixel()));
         self.screenshot_taker
             .request_screenshot(webview_id, rect, callback);
+        if self.partitioned && webview.hidden() {
+            self.screenshot_taker
+                .fail_requests(webview_id, ScreenshotCaptureError::CouldNotReadImage);
+            return;
+        }
         self.send_to_constellation(EmbedderToConstellationMessage::RequestScreenshotReadiness(
             webview_id,
         ));
@@ -1591,17 +1689,14 @@ impl Painter {
     }
 
     pub(crate) fn refresh_cursor(&self) {
-        let Some(last_mouse_move_position) = self.last_mouse_move_position else {
+        let Some((id, point)) = self.last_mouse_move_position else {
             return;
         };
-
-        let Some(hit_test_result) = Self::hit_test_at_point_with_api_and_document(
-            &self.webrender_api,
-            self.webrender_document,
-            last_mouse_move_position,
-        )
-        .first()
-        .cloned() else {
+        let Some(view) = self.webview_renderer(id) else {
+            return;
+        };
+        let Some(hit_test_result) = view.hit_test(&self.webrender_api, point).into_iter().next()
+        else {
             return;
         };
 

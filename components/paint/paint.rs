@@ -51,7 +51,7 @@ use webgl::webgl_thread::WebGLContextBusyMap;
 #[cfg(feature = "webgpu")]
 use webgpu::canvas_context::WebGpuExternalImageMap;
 use webrender::{CaptureBits, MemoryReport};
-use webrender_api::units::{DevicePixel, DevicePoint, DeviceRect};
+use webrender_api::units::{DeviceIntRect, DevicePixel, DevicePoint, DeviceRect};
 use webrender_api::{FontInstanceKey, FontKey, ImageKey};
 #[cfg(feature = "webxr")]
 use webxr::WebXrRegistry;
@@ -201,6 +201,19 @@ bitflags! {
         /// The observers of the refresh driver wait for a paint after the next frame start.
         const FrameStart = 1 << 6;
     }
+}
+
+/// 共享绘图区域校验失败时保留原来的布局。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SharedViewportError {
+    Empty,
+    DifferentContext,
+    MissingView,
+    DuplicateView,
+    InvalidBounds,
+    Overlap,
+    SurfaceTooLarge,
+    ContextUnavailable,
 }
 
 impl Paint {
@@ -747,6 +760,20 @@ impl Paint {
         }
         self.painter_mut(webview_id.into())
             .set_hidpi_scale_factor(webview_id, new_scale_factor);
+    }
+
+    pub fn set_shared_viewports(
+        &self,
+        size: PhysicalSize<u32>,
+        layout: &[(WebViewId, DeviceIntRect)],
+    ) -> Result<(), SharedViewportError> {
+        let (first, _) = layout.first().ok_or(SharedViewportError::Empty)?;
+        if self.shutdown_state() != ShutdownState::NotShuttingDown {
+            return Err(SharedViewportError::ContextUnavailable);
+        }
+        self.maybe_painter_mut((*first).into())
+            .ok_or(SharedViewportError::ContextUnavailable)?
+            .set_shared_viewports(size, layout)
     }
 
     pub fn resize_rendering_context(&self, webview_id: WebViewId, new_size: PhysicalSize<u32>) {
