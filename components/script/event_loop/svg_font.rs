@@ -11,7 +11,7 @@ use fonts::{
 };
 use icu_locale_core::subtags::Language;
 use net_traits::image_cache::FontResolver;
-use resvg::usvg::{Font, FontFamily, FontStretch, FontStyle, fontdb};
+use resvg::usvg::{Font, FontData, FontFamily, FontKey, FontStretch, FontStyle, fontdb};
 use rustc_hash::FxHashMap;
 use style::computed_values::font_optical_sizing::T as FontOpticalSizing;
 use style::properties::longhands::font_variant_caps::computed_value::T as FontVariantCaps;
@@ -27,92 +27,59 @@ use webrender_api::FontVariation;
 /// Used to dynamically query fonts used in SVGs and insert them into the fontDB used when rasterizing.
 #[derive(MallocSizeOf)]
 pub struct SvgFontResolver {
-    /// Cache for Font to the font it resolved to. It keeps the fonts and not their IDs, because
-    /// every SVG has a database of its own.
-    font_cache: Mutex<FxHashMap<Font, FontDataAndIndex>>,
-    fallback_font_cache: Mutex<FxHashMap<(char, u16, bool), Vec<FontDataAndIndex>>>,
     #[conditional_malloc_size_of]
     context: Arc<FontContext>,
+    /// A small cache mapping [`resvg::usvg::Font`] to [`resvg::usvg::FontKey`]
+    font_cache: Mutex<FxHashMap<Font, FontKey>>,
+    /// Fallback fonts ordered by insertion; filtering by `used` preserves the family priority order.
+    fallback_cache: Mutex<FxHashMap<(char, u16, bool), Vec<FontKey>>>,
+    /// 只追加不删除，保证不同 SVG 和动画帧中的 FontKey 始终指向同一字形面。
+    database: Mutex<Vec<fontdb::FaceInfo>>,
 }
 
 impl SvgFontResolver {
     pub(crate) fn new(context: Arc<FontContext>) -> Self {
         Self {
-            font_cache: Mutex::new(FxHashMap::default()),
-            fallback_font_cache: Mutex::new(FxHashMap::default()),
             context,
+            database: Mutex::new(Vec::new()),
+            font_cache: Mutex::new(FxHashMap::default()),
+            fallback_cache: Mutex::new(FxHashMap::default()),
         }
     }
 
-    /// Insert the font into the database in [`SvgFontResolver`] and into the cache.
-    fn insert_into_database(
-        &self,
-        font: &Font,
-        database: &mut Arc<fontdb::Database>,
-    ) -> Option<fontdb::ID> {
-        let font_descriptor = font_to_fontdescriptor(font);
-
-        // 作者指定的字体都不可用时，仍需要一个起始字体才能继续逐字回退。
-        for family in font.families().iter().chain([&FontFamily::SansSerif]) {
-            let family_descriptor = FontFamilyDescriptor::new(
-                fontfamily_to_singlefontfamily(family),
-                FontSearchScope::Any,
-            );
-
-            let Some(font_template) = self
-                .context
-                .matching_templates(&font_descriptor, &family_descriptor)
-                .into_iter()
-                .next()
-            else {
-                log::debug!(
-                    "Cannot find matching font_template from font {font:?}, font-descriptor {font_descriptor:?}, family_descriptor: {family_descriptor:?} for this family {family:?}"
-                );
-                continue;
-            };
-
-            let Some(font_ref) = self.context.font(font_template, &font_descriptor) else {
-                continue;
-            };
-
-            let Ok(data_and_index) = font_ref.font_data_and_index() else {
-                continue;
-            };
-
-            if let Some(id) = get_or_load_font(data_and_index, database) {
-                self.font_cache
-                    .lock()
-                    .unwrap()
-                    .insert(font.clone(), data_and_index.clone());
-                return Some(id);
-            }
+    fn insert_font_data(&self, font: &FontDataAndIndex) -> Option<FontKey> {
+        let mut faces = self.database.lock().unwrap();
+        let matches = |face: &fontdb::FaceInfo| {
+            face.index == font.index &&
+                matches!(&face.source, fontdb::Source::Binary(data)
+                    if std::ptr::eq((**data).as_ref(), font.data.as_ref()))
+        };
+        if let Some(pos) = faces.iter().position(matches) {
+            return Some(FontKey(pos as u64));
         }
 
-        None
-    }
-}
-
-/// Add the font to the database if does not exist in it, otherwise returns the ID.
-fn get_or_load_font(
-    data_and_index: &FontDataAndIndex,
-    database: &mut Arc<fontdb::Database>,
-) -> Option<fontdb::ID> {
-    let data = data_and_index.data.as_ref();
-    let existing_face = database.faces().find(|face| {
-        let same_data = matches!(
-            &face.source,
-            fontdb::Source::Binary(face_data) if std::ptr::eq((**face_data).as_ref(), data)
-        );
-        same_data && face.index == data_and_index.index
-    });
-    if let Some(face) = existing_face {
-        return Some(face.id);
+        // 字体集合中可能有无法解析的成员，按实际索引匹配，不能按返回顺序取值。
+        let mut db = fontdb::Database::new();
+        db.load_font_source(fontdb::Source::Binary(Arc::new(font.data.clone())));
+        let pos = db.faces().position(matches)?;
+        let key = FontKey((faces.len() + pos) as u64);
+        faces.extend(db.faces().cloned());
+        Some(key)
     }
 
-    let ids = Arc::make_mut(database).load_font_source(fontdb::Source::Binary(Arc::new(
-        data_and_index.data.clone(),
-    )));
-    ids.get(data_and_index.index as usize).copied()
+    fn fallback_style(&self, key: FontKey) -> Option<(u16, bool)> {
+        let faces = self.database.lock().unwrap();
+        let face = faces.get(key.0 as usize)?;
+        #[cfg(target_os = "macos")]
+        let sans = face.monospaced ||
+            face.families.iter().any(|(name, _)| {
+                matches!(name.as_str(), "Helvetica" | "Helvetica Neue" | "Arial") ||
+                    name.contains("Sans")
+            });
+        #[cfg(not(target_os = "macos"))]
+        let sans = false;
+        Some((face.weight.0, sans))
+    }
 }
 
 fn font_to_fontdescriptor(font: &Font) -> FontDescriptor {
@@ -184,54 +151,75 @@ fn fontfamily_to_singlefontfamily(family: &FontFamily) -> SingleFontFamily {
     }
 }
 
-impl FontResolver for SvgFontResolver {
-    fn resolve(&self, font: &Font, database: &mut Arc<fontdb::Database>) -> Option<fontdb::ID> {
-        {
-            let font_cache = self.font_cache.lock().unwrap();
-            if let Some(data_and_index) = font_cache.get(font) {
-                return get_or_load_font(data_and_index, database);
-            }
+impl resvg::usvg::FontResolver for SvgFontResolver {
+    fn select_font(&self, font: &Font) -> Option<FontKey> {
+        if let Some(font_key) = self.font_cache.lock().unwrap().get(font) {
+            return Some(*font_key);
         }
-        self.insert_into_database(font, database)
+
+        let font_descriptor = font_to_fontdescriptor(font);
+
+        // 作者指定的字体都不可用时，仍需要一个起始字体才能继续逐字回退。
+        for family in font.families().iter().chain([&FontFamily::SansSerif]) {
+            let family_descriptor = FontFamilyDescriptor::new(
+                fontfamily_to_singlefontfamily(family),
+                FontSearchScope::Any,
+            );
+
+            let Some(font_template) = self
+                .context
+                .matching_templates(&font_descriptor, &family_descriptor)
+                .into_iter()
+                .next()
+            else {
+                log::debug!(
+                    "Cannot find matching font_template from font {font:?}, font-descriptor {font_descriptor:?}, family_descriptor: {family_descriptor:?} for this family {family:?}"
+                );
+                continue;
+            };
+
+            let Some(font_ref) = self.context.font(font_template, &font_descriptor) else {
+                continue;
+            };
+
+            let Ok(data_and_index) = font_ref.font_data_and_index() else {
+                continue;
+            };
+
+            let Some(font_key) = self.insert_font_data(data_and_index) else {
+                continue;
+            };
+            self.font_cache
+                .lock()
+                .unwrap()
+                .insert(font.clone(), font_key);
+            return Some(font_key);
+        }
+
+        None
     }
 
-    fn resolve_fallback(
-        &self,
-        character: char,
-        excluded: &[fontdb::ID],
-        database: &mut Arc<fontdb::Database>,
-    ) -> Option<fontdb::ID> {
-        // 回退必须保留首选字体的粗细，不能跨粗细复用同一字形。
-        let primary = excluded.first().and_then(|id| database.face(*id));
-        let weight = primary.map_or(400, |face| face.weight.0);
-        #[cfg(target_os = "macos")]
-        let sans = primary.is_some_and(|face| {
-            face.monospaced ||
-                face.families.iter().any(|(name, _)| {
-                    matches!(name.as_str(), "Helvetica" | "Helvetica Neue" | "Arial") ||
-                        name.contains("Sans")
-                })
-        });
-        #[cfg(not(target_os = "macos"))]
-        let sans = false;
+    fn select_fallback(&self, character: char, font: &Font, used: &[FontKey]) -> Option<FontKey> {
+        // 与升级前一致，按实际选中的首个字体回退，避免候选列表中的其他字体影响中文字形。
+        let (weight, sans) = used
+            .first()
+            .and_then(|key| self.fallback_style(*key))
+            .unwrap_or((font.weight(), false));
         let cache_key = (character, weight, sans);
-        {
-            let font_cache = self.fallback_font_cache.lock().unwrap();
-            if let Some(font_id) = font_cache
-                .get(&cache_key)
-                .into_iter()
-                .flatten()
-                .filter_map(|data_and_index| get_or_load_font(data_and_index, database))
-                .find(|font_id| !excluded.contains(font_id))
-            {
-                return Some(font_id);
+        if let Some(keys) = self.fallback_cache.lock().unwrap().get(&cache_key) {
+            for key in keys {
+                if !used.contains(key) {
+                    return Some(*key);
+                }
             }
         }
+
         let fallback_options =
             FallbackFontSelectionOptions::new(character, None, Language::UNKNOWN)
                 .with_sans_serif(sans);
         let families = fallback_font_families(fallback_options);
         let fallback_descriptor = fallback_descriptor(weight);
+
         for family in families {
             let family = FontFamilyDescriptor::new(
                 SingleFontFamily::FamilyName(FamilyName {
@@ -257,23 +245,35 @@ impl FontResolver for SvgFontResolver {
                     continue;
                 };
 
-                let Some(id) = get_or_load_font(data_and_index, database) else {
+                let Some(key) = self.insert_font_data(data_and_index) else {
                     continue;
                 };
-
-                if excluded.contains(&id) {
+                if used.contains(&key) {
                     continue;
                 }
 
-                self.fallback_font_cache
-                    .lock()
-                    .unwrap()
-                    .entry(cache_key)
-                    .or_default()
-                    .push(data_and_index.clone());
-                return Some(id);
+                let mut cache = self.fallback_cache.lock().unwrap();
+                let keys = cache.entry(cache_key).or_default();
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+                return Some(key);
             }
         }
         None
     }
+
+    fn load(&self, key: FontKey) -> Option<FontData> {
+        let faces = self.database.lock().unwrap();
+        let face = faces.get(key.0 as usize)?;
+        let fontdb::Source::Binary(data) = &face.source else {
+            return None;
+        };
+        Some(FontData {
+            data: data.clone(),
+            index: face.index,
+        })
+    }
 }
+
+impl FontResolver for SvgFontResolver {}

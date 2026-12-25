@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dpi::PhysicalSize;
 use embedder_traits::{NamedCursor, RefreshDriver, UrlRequest};
@@ -1561,5 +1561,127 @@ fn test_favicon_fallback_to_favicon_ico() {
         .spin(|| webview.favicon().is_none() || webview.url().as_ref() != Some(&without_icon_url));
     assert!(webview.favicon().is_some());
 
+    let _ = server.close();
+}
+
+#[test]
+fn test_cross_origin_location_obeys_sandbox() {
+    let test = ServoTest::new();
+    let (child, child_url) = make_server(|request, response| {
+        if request.uri().path() == "/done" {
+            return;
+        }
+        response
+            .headers_mut()
+            .insert("content-type", "text/html".parse().unwrap());
+        *response.body_mut() = make_body(
+            br#"<!doctype html><script>
+            try { top.location.href = location.origin + '/done'; }
+            catch (e) { parent.postMessage(e.name, '*'); }
+        </script>"#
+                .to_vec(),
+        );
+    });
+    let child_port = child_url.port().unwrap();
+    let (parent, parent_url) = make_server(move |request, response| {
+        let flags = if request.uri().path() == "/allow" {
+            "allow-top-navigation"
+        } else {
+            ""
+        };
+        response
+            .headers_mut()
+            .insert("content-type", "text/html".parse().unwrap());
+        *response.body_mut() = make_body(
+            format!(
+                r#"<!doctype html>
+            <script>onmessage = e => document.title = e.data</script>
+            <iframe sandbox="allow-scripts {flags}" src="http://127.0.0.1:{child_port}/"></iframe>"#
+            )
+            .into_bytes(),
+        );
+    });
+    // 两个页面分属不同站点，强制经过跨线程的 Location.href 分支。
+    for path in ["block", "allow"] {
+        let view = WebViewBuilder::new(test.servo(), test.rendering_context.clone())
+            .delegate(Rc::new(WebViewDelegateImpl::default()))
+            .url(parent_url.as_url().join(path).unwrap())
+            .build();
+        let start = Instant::now();
+        test.spin(|| {
+            start.elapsed() < Duration::from_secs(5) &&
+                view.page_title().unwrap_or_default().is_empty() &&
+                !view.url().is_some_and(|url| url.path() == "/done")
+        });
+        if path == "block" {
+            assert_eq!(
+                view.page_title().as_deref(),
+                Some("SecurityError"),
+                "{:?}",
+                view.url()
+            );
+        } else {
+            assert_eq!(view.url().unwrap().path(), "/done");
+        }
+    }
+    let _ = parent.close();
+    let _ = child.close();
+}
+
+#[test]
+fn test_service_worker_install_once() {
+    let mut prefs = Preferences::default();
+    prefs.dom_serviceworker_enabled = true;
+    prefs.dom_indexeddb_enabled = true;
+    prefs.network_http_proxy_uri.clear();
+    let test = ServoTest::new_with_builder(|builder| builder.preferences(prefs));
+    // 激活时回报安装次数及 waitUntil 的完成状态。
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (server, url) = make_server(move |request, response| {
+        if request.uri().path().starts_with("/report/") {
+            tx.send(request.uri().path().to_owned()).unwrap();
+            return;
+        }
+        let (mime, body) = match request.uri().path() {
+            "/sw.js" => (
+                "text/javascript",
+                r#"
+                let installs = 0, settled = false;
+                oninstall = e => {
+                    if (e instanceof InstallEvent) installs++;
+                    e.waitUntil(new Promise(resolve => setTimeout(() => { settled = true; resolve(); }, 100)));
+                };
+                onactivate = e => e.waitUntil(fetch('/report/' + installs + '/' + settled));
+            "#,
+            ),
+            _ => (
+                "text/html",
+                r#"<!doctype html><script>
+                navigator.serviceWorker.register('/sw.js').then(reg => {
+                    reg.onupdatefound = () => document.title = "found";
+                }).catch(e => document.title = e.toString());
+            </script>"#,
+            ),
+        };
+        response
+            .headers_mut()
+            .insert("content-type", mime.parse().unwrap());
+        *response.body_mut() = make_body(body.as_bytes().to_vec());
+    });
+    let view = WebViewBuilder::new(test.servo(), test.rendering_context.clone())
+        .delegate(Rc::new(WebViewDelegateImpl::default()))
+        .url(url.as_url().clone())
+        .build();
+    let start = Instant::now();
+    let report = RefCell::new(None);
+    test.spin(|| {
+        if let Ok(path) = rx.try_recv() {
+            *report.borrow_mut() = Some(path);
+        }
+        start.elapsed() < Duration::from_secs(5) &&
+            (report.borrow().is_none() || view.page_title().is_none())
+    });
+    assert_eq!(view.page_title().as_deref(), Some("found"));
+    assert_eq!(report.take().as_deref(), Some("/report/1/true"));
     let _ = server.close();
 }

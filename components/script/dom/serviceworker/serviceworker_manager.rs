@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 
-use crossbeam_channel::{Sender, select, unbounded};
+use crossbeam_channel::{SendError, Sender, select, unbounded};
 use fonts::{FontContext, SystemFontServiceProxy};
 use net_traits::image_cache::{ImageCache, ImageCacheFactory};
 use net_traits::{CoreResourceMsg, CustomResponseMediator, CustomResponseResult};
@@ -84,8 +84,11 @@ impl ServiceWorker {
     }
 
     /// Send a message to the running service worker scope.
-    fn send_message(&self, msg: ServiceWorkerScriptMsg) {
-        let _ = self.sender.send(msg);
+    fn send_message(
+        &self,
+        msg: ServiceWorkerScriptMsg,
+    ) -> Result<(), SendError<ServiceWorkerScriptMsg>> {
+        self.sender.send(msg)
     }
 }
 
@@ -144,8 +147,7 @@ struct ServiceWorkerRegistration {
     waiting_worker: Option<ServiceWorker>,
     /// <https://w3c.github.io/ServiceWorker/#dfn-installing-worker>
     installing_worker: Option<ServiceWorker>,
-    /// A channel to send control message to the worker,
-    /// currently only used to signal shutdown.
+    /// A channel to send control message to the worker
     control_sender: Option<Sender<ServiceWorkerControlMsg>>,
     /// A handle to join on the worker thread.
     join_handle: Option<JoinHandle<()>>,
@@ -276,8 +278,12 @@ impl ServiceWorkerRegistration {
         // deferred until the worker sends ServiceWorkerMsg::FinishActivate.
         // Known risk (stage 1): if the worker times out or exits before sending
         // FinishActivate, its state remains "activating".
-        if let Some(active_worker) = self.active_worker.as_ref() {
-            active_worker.send_message(ServiceWorkerScriptMsg::Activate);
+        if let Some(active_worker) = self.active_worker.as_ref() &&
+            active_worker
+                .send_message(ServiceWorkerScriptMsg::Activate)
+                .is_err()
+        {
+            warn!("通知活动服务工作线程触发 activate 事件失败");
         }
 
         // Step 6: Let matchedClients be a list of service worker clients
@@ -324,8 +330,7 @@ pub struct ServiceWorkerManager {
     image_cache_factory: Arc<dyn ImageCacheFactory>,
     /// A shared [`CrossProcessPaintApi`] to use for all service workers spawned by this [`ServiceWorkerManager`].
     paint_api: CrossProcessPaintApi,
-    /// Worker ids whose FinishInstall message arrived before install() registered
-    /// the worker as installing.
+    /// 在 install() 登记之前收到 InstallEventFinished 的工作线程。
     pending_finish_install: Vec<ServiceWorkerId>,
 }
 
@@ -386,7 +391,13 @@ impl ServiceWorkerManager {
             let Some(registration) = self.registrations.get(&scope) &&
             let Some(ref worker) = registration.active_worker
         {
-            worker.send_message(ServiceWorkerScriptMsg::Response(mediator));
+            // 通道关闭时从发送错误中取回请求，正常转发无需复制请求头和正文。
+            if let Err(SendError(ServiceWorkerScriptMsg::Response(mediator))) =
+                worker.send_message(ServiceWorkerScriptMsg::Response(mediator))
+            {
+                warn!("转发请求到服务工作线程失败，回退到网络请求");
+                let _ = mediator.response_chan.send(CustomResponseResult::Fallback);
+            }
             return true;
         }
         let _ = mediator.response_chan.send(CustomResponseResult::Fallback);
@@ -404,6 +415,21 @@ impl ServiceWorkerManager {
         match msg {
             ServiceWorkerMsg::Timeout(_scope) => {
                 // TODO: https://w3c.github.io/ServiceWorker/#terminate-service-worker
+            },
+            ServiceWorkerMsg::ServiceWorkerUpdateFound(registration_id) => {
+                for registration in self.registrations.values() {
+                    if let Some(ref control_sender) = registration.control_sender &&
+                        control_sender
+                            .send(ServiceWorkerControlMsg::ServiceWorkerUpdateFound(
+                                registration_id,
+                            ))
+                            .is_err()
+                    {
+                        warn!(
+                            "Failed to forward service worker update found from script to worker."
+                        );
+                    }
+                }
             },
             ServiceWorkerMsg::ForwardDOMMessage(msg, scope_url) => {
                 if let Some(registration) = self.registrations.get_mut(&scope_url) {
@@ -532,7 +558,12 @@ impl ServiceWorkerManager {
                         &registration.installing_worker,
                     ] {
                         let Some(worker) = worker else { continue };
-                        worker.send_message(ServiceWorkerScriptMsg::SetNetworkOnlineState(online));
+                        if worker
+                            .send_message(ServiceWorkerScriptMsg::SetNetworkOnlineState(online))
+                            .is_err()
+                        {
+                            warn!("Failed to send network online state to service worker.");
+                        }
                     }
                 }
             },
@@ -837,7 +868,7 @@ impl ServiceWorkerManager {
             )
         };
 
-        // Step 7: Invoke Resolve Job Promise with job and registration
+        // Step 6. Invoke Resolve Job Promise with job and registration
         let client = job.client.clone();
         if client
             .send(ServiceWorkerAlgorithmResult::Job(
@@ -858,8 +889,22 @@ impl ServiceWorkerManager {
             warn!("Failed to send resolve job promise result to script.");
         }
 
-        // Race guard: if FinishInstall arrived before the worker was registered
-        // as installing, complete the installation now.
+        // Step 7: Let settingsObjects be all environment settings
+        // objects whose origin is registration’s scope url’s origin.
+        // Step 8: Fire updatefound on registration objects for this scope.
+        if self
+            .constellation_sender
+            .send(ServiceWorkerManagerMsg::UpdateFound {
+                registration_id,
+                origin: new_worker.script_url.origin(),
+            })
+            .is_err()
+        {
+            error!("Failed to send UpdateFound message to constellation.");
+        }
+
+        // 脚本执行后由全局作用域派发一次 install，等待 waitUntil 完成。
+        // 若 InstallEventFinished 先于登记到达，在此补完安装。
         if let Some(index) = self
             .pending_finish_install
             .iter()
@@ -869,7 +914,7 @@ impl ServiceWorkerManager {
             self.finish_install(job.scope_url.clone(), &mut new_worker);
         }
 
-        // Step 21: Wait for all the tasks queued by Update Worker State invoked in this algorithm to have executed.
+        // Step 21: Wait for `InstallEventFinished` (`waitUntil` promises settled).
         // Note: the installation completes in finish_install().
     }
 

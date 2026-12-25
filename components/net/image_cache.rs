@@ -31,8 +31,7 @@ use pixels::{
 };
 use profile_traits::mem::{Report, ReportKind};
 use profile_traits::path;
-use resvg::tiny_skia;
-use resvg::usvg::{self, fontdb};
+use resvg::{tiny_skia, usvg};
 use rustc_hash::{FxHashMap, FxHashSet};
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::id::{PipelineId, WebViewId};
@@ -89,11 +88,25 @@ const MAX_SVG_PIXMAP_DIMENSION: u32 = 5000;
 // Helper functions.
 // ======================================================================
 
+fn build_usvg_resolvers<'a>(font_resolver: &'a dyn FontResolver) -> usvg::Resolvers<'a> {
+    usvg::Resolvers {
+        image_href: usvg::ImageHrefResolver {
+            resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+            resolve_string: Box::new(move |_: &str, _: &usvg::Options, _: &usvg::Resolvers| {
+                // Do not try to load `href` in <image> as local file path.
+                None
+            }),
+        },
+        font: font_resolver,
+    }
+}
+
 fn parse_svg_document_in_memory(
     bytes: &[u8],
-    usvg_options: Arc<usvg::Options>,
+    usvg_options: &usvg::Options,
+    resolvers: &usvg::Resolvers,
 ) -> Result<usvg::Tree, &'static str> {
-    usvg::Tree::from_data(bytes, &usvg_options)
+    usvg::Tree::from_data(bytes, usvg_options, resolvers)
         .inspect_err(|error| {
             warn!("Error when parsing SVG data: {error}");
         })
@@ -107,6 +120,7 @@ fn decode_bytes_sync(
     cors: CorsStatus,
     content_type: Option<Mime>,
     usvg_options: Arc<usvg::Options>,
+    font_resolver: Arc<dyn FontResolver>,
 ) -> DecoderMsg {
     let is_svg_document = content_type.is_some_and(|content_type| {
         (
@@ -117,16 +131,17 @@ fn decode_bytes_sync(
     });
 
     let image = if is_svg_document {
+        let resolvers = build_usvg_resolvers(font_resolver.as_ref());
         let program = SvgProgram::compile(bytes);
         let initial = program.as_ref().map(|program| program.sample(0.0));
         let parsed = initial
             .as_ref()
-            .and_then(|xml| usvg::Tree::from_str(xml, &usvg_options).ok());
+            .and_then(|xml| usvg::Tree::from_str(xml, &usvg_options, &resolvers).ok());
         let animation = program
             .filter(|p| parsed.is_some() && p.end_time() > 0.0)
             .map(Arc::new);
         parsed
-            .or_else(|| parse_svg_document_in_memory(bytes, usvg_options).ok())
+            .or_else(|| parse_svg_document_in_memory(bytes, &usvg_options, &resolvers).ok())
             .map(|svg_tree| {
                 RasterOrVectorImage::Vector(VectorImageData {
                     svg_tree: Arc::new(svg_tree),
@@ -860,26 +875,7 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
         paint_api: &CrossProcessPaintApi,
         font_resolver: Arc<dyn FontResolver>,
     ) -> Arc<dyn ImageCache> {
-        let image_string_href_resolver = Box::new(move |_: &str, _: &usvg::Options| {
-            // Do not try to load `href` in <image> as local file path.
-            None
-        });
-        let font_resolver2 = font_resolver.clone();
-        let font_resolver3 = font_resolver.clone();
-        let usvg_font_resolver = usvg::FontResolver {
-            select_font: Box::new(move |font, database| font_resolver2.resolve(font, database)),
-            select_fallback: Box::new(move |char, ids, database| {
-                font_resolver3.resolve_fallback(char, ids, database)
-            }),
-        };
-
         let opt = usvg::Options {
-            image_href_resolver: usvg::ImageHrefResolver {
-                resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
-                resolve_string: image_string_href_resolver,
-            },
-            font_resolver: usvg_font_resolver,
-            fontdb: Arc::new(fontdb::Database::new()),
             max_depth: MAX_SVG_DEPTH,
             ..usvg::Options::default()
         };
@@ -903,7 +899,7 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
             broken_image_icon_data: self.broken_image_icon_data.clone(),
             thread_pool: self.thread_pool.clone(),
             usvg_options: Arc::new(opt),
-            usvg_font_resolver: font_resolver.clone(),
+            usvg_font_resolver: font_resolver,
             image_codec: self.image_decoder.clone(),
         })
     }
@@ -920,7 +916,7 @@ pub struct ImageCacheImpl {
     /// same process.
     thread_pool: Arc<ThreadPool>,
     /// The options for usvg. Contains a fontdb::Database and fontresolver.
-    usvg_options: Arc<usvg::Options<'static>>,
+    usvg_options: Arc<usvg::Options>,
     /// A font resolve used for resolving fonts when rasterizing SVGs.
     ///
     /// This is only used inside `usvg::Options` but is here so we can measure it.
@@ -993,13 +989,16 @@ impl ImageCache for ImageCacheImpl {
             };
             let elapsed = (now - vector.start_time.unwrap_or(now)).max(0.0);
             let options = self.usvg_options.clone();
+            let font_resolver = self.usvg_font_resolver.clone();
             let store = self.store.clone();
             let key = *key;
             task.sampling = true;
             self.thread_pool.spawn(move || {
                 SUPPRESS_ABORT_IN_PANIC_HOOK.set(true);
                 let rendered = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                    let tree = usvg::Tree::from_str(&program.sample(elapsed), &options).ok()?;
+                    let resolvers = build_usvg_resolvers(font_resolver.as_ref());
+                    let tree = usvg::Tree::from_str(&program.sample(elapsed), &options, &resolvers)
+                        .ok()?;
                     let mut pixmap =
                         tiny_skia::Pixmap::new(frame.metadata.width, frame.metadata.height)?;
                     let transform = tiny_skia::Transform::from_scale(
@@ -1481,6 +1480,7 @@ impl ImageCache for ImageCacheImpl {
                         let local_store = self.store.clone();
                         let usvg_options = self.usvg_options.clone();
                         let image_decoder = self.image_codec.clone();
+                        let font_resolver = self.usvg_font_resolver.clone();
                         self.thread_pool.spawn(move || {
                             let msg = decode_bytes_sync(
                                 image_decoder.as_ref(),
@@ -1489,6 +1489,7 @@ impl ImageCache for ImageCacheImpl {
                                 cors_status,
                                 content_type,
                                 usvg_options,
+                                font_resolver,
                             );
                             local_store.lock().handle_decoder(msg);
                         });

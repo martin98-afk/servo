@@ -40,9 +40,7 @@ use servo_constellation_traits::{
 };
 use servo_url::{MutableOrigin, ServoUrl};
 use style::thread_state::{self, ThreadState};
-use stylo_atoms::Atom;
 
-use crate::dom::CookieStore;
 use crate::dom::abstractworker::WorkerScriptMsg;
 use crate::dom::abstractworkerglobalscope::{WorkerEventLoopMethods, run_worker_event_loop};
 use crate::dom::bindings::codegen::Bindings::ClientBinding::FrameType;
@@ -68,6 +66,7 @@ use crate::dom::extendablemessageevent::ExtendableMessageEvent;
 use crate::dom::fetchevent::FetchEvent;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::request::Request;
+use crate::dom::serviceworker::installevent::InstallEvent;
 use crate::dom::serviceworker::serviceworkerregistration::ServiceWorkerRegistration;
 #[cfg(feature = "webgpu")]
 use crate::dom::webgpu::identityhub::IdentityHub;
@@ -75,6 +74,7 @@ use crate::dom::worker::TrustedWorkerAddress;
 use crate::dom::workerglobalscope::{
     WorkerDebuggerGlobalScope, WorkerDevtoolsControlMsg, WorkerGlobalScope,
 };
+use crate::dom::{CookieStore, EventBubbles, EventCancelable};
 use crate::fetch::fetch::{CspViolationsProcessor, load_whole_resource};
 use crate::messaging::{CommonScriptMsg, ScriptEventLoopSender};
 use crate::realms::enter_auto_realm;
@@ -151,6 +151,7 @@ impl QueuedTaskConversion for ServiceWorkerScriptMsg {
 
 /// Messages sent from the owning registration.
 pub(crate) enum ServiceWorkerControlMsg {
+    ServiceWorkerUpdateFound(ServiceWorkerRegistrationId),
     /// Shutdown.
     Exit,
 }
@@ -194,14 +195,6 @@ pub(crate) struct ServiceWorkerGlobalScope {
     #[ignore_malloc_size_of = "ImageCache"]
     #[no_trace]
     image_cache: Arc<dyn ImageCache>,
-
-    /// The browsing context id of the page that registered this service worker
-    #[no_trace]
-    browsing_context_id: BrowsingContextId,
-
-    /// The webview id of the page that registered the service worker
-    #[no_trace]
-    webview_id: WebViewId,
 
     /// A receiver of control messages,
     /// currently only used to signal shutdown.
@@ -286,6 +279,8 @@ impl ServiceWorkerGlobalScope {
         ServiceWorkerGlobalScope {
             workerglobalscope: WorkerGlobalScope::new_inherited(
                 init,
+                webview_id,
+                browsing_context_id,
                 DOMString::new(),
                 WorkerType::Classic, // FIXME(cybai): Should be provided from `Run Service Worker`
                 worker_url,
@@ -302,8 +297,6 @@ impl ServiceWorkerGlobalScope {
             ),
             task_queue: TaskQueue::new(receiver),
             own_sender,
-            browsing_context_id,
-            webview_id,
             time_out_port,
             swmanager_sender,
             scope_url,
@@ -594,6 +587,12 @@ impl ServiceWorkerGlobalScope {
             MixedMessage::Control(ServiceWorkerControlMsg::Exit) => {
                 return false;
             },
+            MixedMessage::Control(ServiceWorkerControlMsg::ServiceWorkerUpdateFound(
+                registration_id,
+            )) => {
+                self.upcast::<GlobalScope>()
+                    .fire_update_found(cx, registration_id);
+            },
             MixedMessage::Timer => {},
         }
         true
@@ -605,10 +604,8 @@ impl ServiceWorkerGlobalScope {
     }
 
     fn handle_script_event(&self, msg: ServiceWorkerScriptMsg, cx: &mut JSContext) {
-        use self::ServiceWorkerScriptMsg::*;
-
         match msg {
-            CommonWorker(WorkerScriptMsg::DOMMessage(msg)) => {
+            ServiceWorkerScriptMsg::CommonWorker(WorkerScriptMsg::DOMMessage(msg)) => {
                 let scope = self.upcast::<WorkerGlobalScope>();
                 let target = self.upcast();
 
@@ -639,10 +636,10 @@ impl ServiceWorkerGlobalScope {
                     ExtendableMessageEvent::dispatch_error(cx, target, scope.upcast());
                 }
             },
-            CommonWorker(WorkerScriptMsg::Common(msg)) => {
+            ServiceWorkerScriptMsg::CommonWorker(WorkerScriptMsg::Common(msg)) => {
                 self.upcast::<WorkerGlobalScope>().process_event(msg, cx);
             },
-            Response(mediator) => {
+            ServiceWorkerScriptMsg::Response(mediator) => {
                 let scope = self.upcast::<WorkerGlobalScope>();
                 let mut realm = enter_auto_realm(cx, scope);
                 let cx = &mut realm.current_realm();
@@ -677,14 +674,14 @@ impl ServiceWorkerGlobalScope {
                 scope.perform_a_microtask_checkpoint(cx);
                 event.finish_dispatch(cx, canceled);
             },
-            Activate => {
+            ServiceWorkerScriptMsg::Activate => {
                 let scope = self.upcast::<WorkerGlobalScope>();
                 let mut realm = enter_auto_realm(cx, scope);
                 let cx = &mut realm.current_realm();
                 self.dispatch_activate(cx);
             },
-            WakeUp => {},
-            SetNetworkOnlineState(online) => {
+            ServiceWorkerScriptMsg::WakeUp => {},
+            ServiceWorkerScriptMsg::SetNetworkOnlineState(online) => {
                 self.upcast::<WorkerGlobalScope>()
                     .set_network_online_state(online);
             },
@@ -695,8 +692,14 @@ impl ServiceWorkerGlobalScope {
         ScriptEventLoopSender::ServiceWorker(self.own_sender.clone())
     }
 
-    fn dispatch_install(&self, cx: &mut CurrentRealm) {
-        let event = ExtendableEvent::new(cx, self, Atom::from("install"), false, false);
+    fn dispatch_install(&self, cx: &mut JSContext) {
+        let event = InstallEvent::new(
+            cx,
+            self,
+            atom!("install"),
+            EventBubbles::DoesNotBubble,
+            EventCancelable::NotCancelable,
+        );
         event.upcast::<Event>().fire(cx, self.upcast());
 
         // Wait for all extended lifetime promises to settle before sending
@@ -704,9 +707,11 @@ impl ServiceWorkerGlobalScope {
         // Known risk (stage 1b): if the worker times out or exits before these
         // promises settle, FinishInstall is never sent and installation stalls.
         let this = Trusted::new(self);
-        event.on_extended_promises_settled(Box::new(move || {
-            this.root().queue_finish_install();
-        }));
+        event
+            .upcast::<ExtendableEvent>()
+            .on_extended_promises_settled(Box::new(move || {
+                this.root().queue_finish_install();
+            }));
     }
 
     fn dispatch_activate(&self, cx: &mut CurrentRealm) {
@@ -754,14 +759,6 @@ impl ServiceWorkerGlobalScope {
 
     pub(crate) fn image_cache(&self) -> Arc<dyn ImageCache> {
         self.image_cache.clone()
-    }
-
-    pub(crate) fn browsing_context_id(&self) -> BrowsingContextId {
-        self.browsing_context_id
-    }
-
-    pub(crate) fn webview_id(&self) -> WebViewId {
-        self.webview_id
     }
 }
 
