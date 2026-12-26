@@ -986,11 +986,35 @@ where
 
     fn get_or_create_event_loop_for_new_pipeline(
         &mut self,
+        pipeline_id: PipelineId,
         webview_id: WebViewId,
         parent_pipeline_id: Option<PipelineId>,
         load_data: &LoadData,
         is_private: bool,
     ) -> Result<Rc<EventLoop>, SendError> {
+        // 只复用仍由同画布初始文档持有的事件循环。独立创建浏览上下文组、
+        // Window 和会话历史，最后一张卡退出后无需额外管理线程生命周期。
+        if !is_private &&
+            parent_pipeline_id.is_none() &&
+            let Some((initial, group)) = self
+                .webviews
+                .get(&webview_id)
+                .and_then(|view| view.shared_local_pipeline) &&
+            initial == pipeline_id &&
+            load_data.creation_sandboxing_flag_set.is_empty()
+        {
+            let painter = PainterId::from(webview_id);
+            for (id, view) in &self.webviews {
+                if PainterId::from(*id) == painter &&
+                    let Some(peer) = view
+                        .shared_local_pipeline
+                        .filter(|&(_, lane)| lane == group)
+                        .and_then(|(id, _)| self.pipelines.get(&id))
+                {
+                    return Ok(peer.event_loop.clone());
+                }
+            }
+        }
         let registered_domain_name = if load_data
             .creation_sandboxing_flag_set
             .contains(SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG)
@@ -1049,6 +1073,7 @@ where
         };
 
         let event_loop = match self.get_or_create_event_loop_for_new_pipeline(
+            new_pipeline_id,
             webview_id,
             parent_pipeline_id,
             &load_data,
@@ -1478,8 +1503,8 @@ where
             },
             // Create a new top level browsing context. Will use response_chan to return
             // the browsing context id.
-            EmbedderToConstellationMessage::NewWebView(url, new_webview_details) => {
-                self.handle_new_top_level_browsing_context(url, new_webview_details);
+            EmbedderToConstellationMessage::NewWebView(url, details, local_script_group) => {
+                self.handle_new_top_level_browsing_context(url, details, local_script_group);
             },
             // Close a top level browsing context.
             EmbedderToConstellationMessage::CloseWebView(webview_id) => {
@@ -1554,6 +1579,20 @@ where
                 script,
             ) => {
                 self.handle_evaluate_javascript(webview_id, evaluation_id, script);
+            },
+            EmbedderToConstellationMessage::RunJavaScriptBatch(webview_id, scripts) => {
+                if let Some(pipeline) = self
+                    .browsing_contexts
+                    .get(&BrowsingContextId::from(webview_id))
+                    .and_then(|context| self.pipelines.get(&context.pipeline_id))
+                {
+                    let _ = pipeline
+                        .event_loop
+                        .send(ScriptThreadMessage::RunJavaScriptBatch(
+                            pipeline.id,
+                            scripts,
+                        ));
+                }
             },
             EmbedderToConstellationMessage::CreateMemoryReport(sender) => {
                 self.mem_profiler_chan.send(ProfilerMsg::Report(sender));
@@ -1933,7 +1972,7 @@ where
                     load_data,
                     history_handling,
                 );
-            }
+            },
             ScriptToConstellationMessage::AbortLoadUrl => {
                 self.handle_abort_load_url_msg(webview_id, source_pipeline_id);
             },
@@ -3804,9 +3843,11 @@ where
             viewport_details,
             user_content_manager_id,
         }: NewWebViewDetails,
+        local_script_group: Option<u32>,
     ) {
         let pipeline_id = PipelineId::new();
         let browsing_context_id = BrowsingContextId::from(webview_id);
+        let local_script_group = local_script_group.filter(|_| url.scheme() == "file");
         let load_data = LoadData::new_for_new_unrelated_webview(url);
         let is_private = false;
 
@@ -3819,6 +3860,9 @@ where
             browsing_context_id,
             user_content_manager_id,
         );
+        if let Some(group) = local_script_group {
+            new_webview.shared_local_pipeline = Some((pipeline_id, group));
+        }
         new_webview.add_pending_change(SessionHistoryChange {
             webview_id,
             browsing_context_id,
@@ -5893,17 +5937,26 @@ where
 
     #[servo_tracing::instrument(skip_all)]
     fn set_webview_hidden(&mut self, webview_id: WebViewId, hidden: bool) {
-        if self
-            .webviews
-            .get_mut(&webview_id)
-            .is_none_or(|webview| !webview.set_hidden(hidden))
-        {
+        let Some(webview) = self.webviews.get_mut(&webview_id) else {
+            return;
+        };
+        if !webview.set_hidden(hidden) {
             return;
         }
 
+        // 每个相关脚本事件循环只收一次状态更新，包含仍在加载的文档和子框架。
+        let state = webview.state();
+        let mut notified = FxHashSet::default();
         for pipeline in self.pipelines.values() {
             if pipeline.webview_id == webview_id {
                 pipeline.send_throttle_messages(hidden);
+                if notified.insert(pipeline.event_loop.id()) &&
+                    let Err(error) = pipeline
+                        .event_loop
+                        .send(ScriptThreadMessage::UpdateWebViewState(state.clone()))
+                {
+                    warn!("发送视图可见状态失败：{error}");
+                }
             }
         }
     }

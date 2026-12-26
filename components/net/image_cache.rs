@@ -5,7 +5,7 @@
 use std::cell::{Cell, OnceCell};
 use std::cmp::min;
 use std::collections::hash_map::Entry::{Occupied, Vacant};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::{mem, thread_local};
@@ -516,9 +516,6 @@ struct KeyCache {
     cache: KeyCacheState,
     /// These images are loaded but have no key assigned to yet.
     images_pending_keys: VecDeque<PendingKey>,
-    /// A set of `LoadKey` and image size pairs which have been evicted
-    /// but are either being rasterized or are in images_pending_key
-    evicted_images: HashSet<(LoadKey, DeviceIntSize)>,
 }
 
 impl KeyCache {
@@ -526,7 +523,6 @@ impl KeyCache {
         KeyCache {
             cache: KeyCacheState::Ready(Vec::new()),
             images_pending_keys: VecDeque::new(),
-            evicted_images: HashSet::new(),
         }
     }
 }
@@ -638,13 +634,10 @@ impl ImageCacheStore {
     /// If a key is available the image will be immediately loaded, otherwise it will load then the next batch of
     /// keys is received. Only call this if the image does not have a `LoadKey` yet.
     fn load_image_with_keycache(&mut self, pending_image: PendingKey) {
-        if let PendingKey::Svg((pending_id, ref _raster_image, requested_size)) = pending_image &&
-            self.key_cache
-                .evicted_images
-                .remove(&(pending_id, requested_size))
+        // 已淘汰的任务不再占用待分配队列或 WebRender 图像键。
+        if let PendingKey::Svg((id, _, size)) = &pending_image &&
+            !self.rasterized_vector_images.contains_key(&(*id, *size))
         {
-            self.svg_rasterization_task_store
-                .remove_being_rasterized(pending_id, requested_size);
             return;
         }
         match self.key_cache.cache {
@@ -662,16 +655,6 @@ impl ImageCacheStore {
             },
             KeyCacheState::PipelineClosed => {},
         }
-    }
-
-    fn evict_image_from_keycache(
-        &mut self,
-        image_id: &PendingImageId,
-        requested_size: &DeviceIntSize,
-    ) {
-        self.key_cache
-            .evicted_images
-            .insert((*image_id, *requested_size));
     }
 
     fn fetch_more_image_keys(&mut self) {
@@ -1173,18 +1156,10 @@ impl ImageCache for ImageCacheImpl {
         {
             let mut store = self.store.lock();
             let key = (image_id, requested_size);
-            if !store.vector_images.contains_key(&image_id) {
-                warn!("Unknown image requested for rasterization for key {key:?}");
-                return;
-            };
-
-            let Some(task) = store.rasterized_vector_images.get_mut(&key) else {
-                warn!("Image rasterization task not found in the cache for key {key:?}");
-                return;
-            };
-
-            // If `result` is `None`, the task is still pending.
-            if task.result.is_none() {
+            // 任务可能在布局返回与脚本注册之间已被淘汰。此时也要结束等待。
+            if let Some(task) = store.rasterized_vector_images.get_mut(&key) &&
+                task.result.is_none()
+            {
                 task.listeners.push((pipeline_id, callback));
                 return;
             }
@@ -1232,20 +1207,6 @@ impl ImageCache for ImageCacheImpl {
             return RasterizationResult::Image(result);
         }
 
-        if let Some(svg_id) = svg_id &&
-            let Some(old_mapped_image_id) =
-                self.svg_id_image_id_map.lock().insert(svg_id, image_id) &&
-            old_mapped_image_id != image_id
-        {
-            store.vector_images.remove(&old_mapped_image_id);
-            store
-                .rasterized_vector_images
-                .remove(&(old_mapped_image_id, requested_size));
-            store
-                .svg_rasterization_task_store
-                .remove_all_for_id(old_mapped_image_id);
-        }
-
         let natural_size = vector_image.svg_tree.size().to_int_size();
         let natural_tinyskia_size = {
             let width = natural_size.width().min(MAX_SVG_PIXMAP_DIMENSION);
@@ -1278,10 +1239,19 @@ impl ImageCache for ImageCacheImpl {
             return RasterizationResult::InvalidSvgParameters;
         }
 
-        if store
-            .svg_rasterization_task_store
-            .is_or_set_being_rasterized(image_id, requested_size)
+        let mut retired = Vec::new();
+        if let Some(svg_id) = svg_id &&
+            let Some(old_id) = self.svg_id_image_id_map.lock().insert(svg_id, image_id) &&
+            old_id != image_id
         {
+            retired = store.retire_svg(old_id, Some(&svg_id));
+        }
+        let pending = store
+            .svg_rasterization_task_store
+            .is_or_set_being_rasterized(image_id, requested_size);
+        drop(store);
+        notify_retired_svg(retired);
+        if pending {
             return RasterizationResult::PendingRasterization;
         }
 
@@ -1299,8 +1269,7 @@ impl ImageCache for ImageCacheImpl {
 
             // Some SVG documents, primarily ones created by fuzzers, can cause resvg to fail
             // assertions and panic. We catch any panics in `resvg::render` here so that we don't
-            // crash the whole engine for such cases. In case of a panic, the completion listeners
-            // added for this request will never get called.
+            // crash the whole engine for such cases.
             //
             // We also need to set `SUPPRESS_ABORT_IN_PANIC_HOOK` for the duration of the call
             // because servoshell registers a custom hook that intercepts the panic and crashes
@@ -1349,21 +1318,8 @@ impl ImageCache for ImageCacheImpl {
                 },
                 Err(_) => {
                     warn!("resvg panicked while rasterizing SVG image {image_id:?} at {requested_size:?}");
-                    let mut store = store.lock();
-                    // Clean up data for this rasterization request.
-                    store
-                        .svg_rasterization_task_store
-                        .remove_being_rasterized(image_id, requested_size);
-                    store
-                        .rasterized_vector_images
-                        .remove(&(image_id, requested_size));
-
-                    // Remove the `image_id` from `vector_images` so the check at the top of this
-                    // method will fail for subsequent calls and won't trigger rasterization
-                    // again. Note, however, this means subsequent rasterization requests for
-                    // a different `requested_size` will also fail, but the panics in resvg so far
-                    // seem indepenent of the size, so this should be good enough.
-                    store.vector_images.remove(&image_id);
+                    let retired = store.lock().retire_svg(image_id, None);
+                    notify_retired_svg(retired);
                 },
             }
         });
@@ -1631,6 +1587,42 @@ impl ImageCacheStore {
         }
     }
 
+    /// 一次清理同一版本的所有尺寸。保留可用的旧帧，锁外通知等待布局的文档。
+    fn retire_svg(&mut self, id: PendingImageId, fallback: Option<&Uuid>) -> RetiredSvg {
+        self.vector_images.remove(&id);
+        self.svg_rasterization_task_store.remove_all_for_id(id);
+        self.key_cache.images_pending_keys.retain(
+            |pending| !matches!(pending, PendingKey::Svg((pending_id, ..)) if *pending_id == id),
+        );
+        let mut retired = Vec::new();
+        let tasks = self
+            .rasterized_vector_images
+            .extract_if(|(image_id, _), _| *image_id == id)
+            .collect::<Vec<_>>();
+        for ((image_id, requested_size), task) in tasks {
+            if let Some(image) = task.result {
+                if let Some(svg_id) = fallback
+                    && image.id.is_some()
+                {
+                    self.store_svg_fallback(svg_id, image);
+                } else {
+                    self.delete_raster_image(&image);
+                }
+            }
+            for (pipeline_id, callback) in task.listeners {
+                retired.push((
+                    callback,
+                    RasterizationCompleteResponse {
+                        pipeline_id,
+                        image_id,
+                        requested_size,
+                    },
+                ));
+            }
+        }
+        retired
+    }
+
     fn remove_svg_fallback(&mut self, svg_id: &Uuid) {
         if let Some(image) = self.svg_fallback_images.remove(svg_id) {
             self.delete_raster_image(&image);
@@ -1648,6 +1640,16 @@ impl ImageCacheStore {
     }
 }
 
+type RetiredSvg = Vec<(ImageCacheResponseCallback, RasterizationCompleteResponse)>;
+
+fn notify_retired_svg(retired: RetiredSvg) {
+    for (callback, response) in retired {
+        callback(ImageCacheResponseMessage::VectorImageRasterizationComplete(
+            response,
+        ));
+    }
+}
+
 impl Drop for ImageCacheStore {
     fn drop(&mut self) {
         self.clear();
@@ -1660,32 +1662,12 @@ impl ImageCacheImpl {
         if !keep_fallback {
             store.remove_svg_fallback(svg_id);
         }
-        if let Some(mapped_image_id) = self.svg_id_image_id_map.lock().remove(svg_id) {
-            store.pending_loads.remove(&mapped_image_id);
-            store.vector_images.remove(&mapped_image_id);
-            let keys_to_remove = store
-                .rasterized_vector_images
-                .keys()
-                .filter(|(id, _size)| *id == mapped_image_id)
-                .cloned()
-                .collect::<Vec<_>>();
-            for (id, requested_size) in keys_to_remove {
-                if let Some(task) = store.rasterized_vector_images.remove(&(id, requested_size)) {
-                    if let Some(image) = task.result {
-                        if keep_fallback && image.id.is_some() {
-                            store.store_svg_fallback(svg_id, image);
-                        } else {
-                            store.delete_raster_image(&image);
-                        }
-                    } else {
-                        store.evict_image_from_keycache(&id, &requested_size);
-                    }
-                }
-            }
-            store
-                .svg_rasterization_task_store
-                .remove_all_for_id(mapped_image_id);
-        }
+        let Some(id) = self.svg_id_image_id_map.lock().remove(svg_id) else {
+            return;
+        };
+        let retired = store.retire_svg(id, keep_fallback.then_some(svg_id));
+        drop(store);
+        notify_retired_svg(retired);
     }
 
     /// Require self.store.lock() before calling.

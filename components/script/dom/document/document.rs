@@ -1262,8 +1262,8 @@ impl Document {
                 }
                 // Step 4.6.2 Set document's page showing flag to true.
                 document.page_showing.set(true);
-                // Step 4.6.3 Update the visibility state of document to "visible".
-                document.update_visibility_state(cx, DocumentVisibilityState::Visible);
+                // 后台标签恢复历史页时仍须沿用宿主可见性。
+                document.sync_webview_visibility(cx);
                 // Step 4.6.4 Fire a page transition event named pageshow at document's relevant
                 // global object with true.
                 let event = PageTransitionEvent::new(
@@ -2116,6 +2116,11 @@ impl Document {
                 .unwrap()
                 .1);
             if let Some(ref callback) = *maybe_callback {
+                #[cfg(feature = "webgl")]
+                servo_canvas_traits::webgl::WebGLChan::animation_frame(|| {
+                    callback.call(cx, self, *timing);
+                });
+                #[cfg(not(feature = "webgl"))]
                 callback.call(cx, self, *timing);
             }
         }
@@ -4585,10 +4590,7 @@ impl Document {
             declarative_refresh: Default::default(),
             resize_observers: Default::default(),
             fonts: Default::default(),
-            // TODO: This is intended to workaround the issue where `visibilityState`
-            // is always hidden. This should really be hooked with system visibility
-            // which involves more work.
-            visibility_state: Cell::new(DocumentVisibilityState::Visible),
+            visibility_state: Cell::new(Self::webview_visibility(window)),
             status_code,
             is_initial_about_blank: Cell::new(is_initial_about_blank),
             allow_declarative_shadow_roots: Cell::new(allow_declarative_shadow_roots),
@@ -5586,6 +5588,18 @@ impl Document {
     }
     pub(crate) fn set_declarative_refresh(&self, refresh: DeclarativeRefresh) {
         *self.declarative_refresh.borrow_mut() = Some(refresh);
+    }
+
+    fn webview_visibility(window: &Window) -> DocumentVisibilityState {
+        if window.webview_state().hidden.get() {
+            DocumentVisibilityState::Hidden
+        } else {
+            DocumentVisibilityState::Visible
+        }
+    }
+
+    pub(crate) fn sync_webview_visibility(&self, cx: &mut JSContext) {
+        self.update_visibility_state(cx, Self::webview_visibility(self.window()));
     }
 
     /// <https://html.spec.whatwg.org/multipage/#visibility-state>

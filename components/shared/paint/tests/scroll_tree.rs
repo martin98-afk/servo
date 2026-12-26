@@ -217,3 +217,26 @@ fn test_scroll_tree_chain_through_overflow_hidden() {
         Some(LayoutVector2D::new(0.0, 0.0))
     );
 }
+
+#[test]
+fn inherited_offsets_match_map_for_both_tree_sizes() {
+    for count in [0, 1, 8, 9, 64] {
+        let mut prior = ScrollTree::default();
+        let mut next = ScrollTree::default();
+        for n in 0..count {
+            let (_, id) = add_mock_scroll_node(&mut prior);
+            prior.set_scroll_offset_for_node_with_external_scroll_id(
+                id,
+                LayoutVector2D::new(n as f32, 90.0),
+                ScrollType::Script,
+            );
+            add_mock_scroll_node(&mut next);
+        }
+        add_mock_scroll_node(&mut next);
+        next.nodes.reverse();
+        let mut reference = next.clone();
+        reference.set_all_scroll_offsets(&prior.scroll_offsets());
+        next.inherit_scroll_offsets(&prior);
+        assert_eq!(next.scroll_offsets(), reference.scroll_offsets());
+    }
+}

@@ -244,7 +244,8 @@ pub trait ImageCache: Sync + Send {
     /// Adds a new listener to be notified once the given `image_id` has been rasterized at
     /// the given `size`. The listener will receive a `VectorImageRasterizationComplete`
     /// message on the given `sender`, even if the listener is called after rasterization
-    /// at has already completed.
+    /// has already completed.
+    /// 若任务被替换或淘汰也会结束等待，调用方重新查询当前图像，不能假定旧纹理仍然有效。
     fn add_rasterization_complete_listener(
         &self,
         pipeline_id: PipelineId,

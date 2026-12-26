@@ -539,7 +539,7 @@ impl fmt::Debug for ShapedText {
     }
 }
 
-#[derive(Clone, Debug, MallocSizeOf)]
+#[derive(Clone, Debug, Default, MallocSizeOf)]
 struct GlyphCountAndAdvance {
     count: usize,
     advance: Au,
@@ -594,6 +594,84 @@ pub struct ShapedTextSlice {
 }
 
 impl ShapedTextSlice {
+    /// 同一字体、同一行的独立字形可能来自多次追加。将已排好的短行收成一段，
+    /// 保持每个字形的编号和原始前进量。带偏移、连字或空白的行沿用原分段。
+    pub fn compact_simple_line(parts: &[Arc<Self>]) -> Option<Arc<Self>> {
+        let first = parts.first()?;
+        let last = parts.last()?;
+        if Arc::ptr_eq(&first.shaped_text, &last.shaped_text) || parts.len() > 128 {
+            return None;
+        }
+        let count = parts.iter().map(|part| part.glyph_count()).sum::<usize>();
+        if !(2..=128).contains(&count) {
+            return None;
+        }
+        let mut line = ShapedText::new(count, false);
+        for part in parts {
+            let entries = &part.shaped_text.glyphs[part.glyph_range.clone()];
+            if part.is_rtl()
+                || part.all_white_space
+                || part.total_word_separators != 0
+                || part.trailing_white_space.removable.count != 0
+                || part.trailing_white_space.hangable.count != 0
+                || part.character_count.0 as usize != entries.len()
+                || entries
+                    .iter()
+                    .any(|entry| !entry.is_simple() || entry.char_is_word_separator())
+            {
+                return None;
+            }
+            line.glyphs.extend_from_slice(entries);
+            line.character_count += part.character_count;
+            line.total_advance += part.total_advance;
+        }
+        Some(Arc::new(Self {
+            glyph_range: 0..count,
+            total_advance: line.total_advance,
+            character_count: line.character_count,
+            total_word_separators: 0,
+            trailing_white_space: TrailingWhiteSpace::default(),
+            all_white_space: false,
+            shaped_text: Arc::new(line),
+        }))
+    }
+
+    /// 合并已确定换行且连续的字形。跨塑形边界时只消费当前段，保留原始索引。
+    pub fn contiguous_prefix(parts: &[Arc<Self>]) -> (usize, Arc<Self>) {
+        let first = &parts[0];
+        let mergeable = |part: &Self| {
+            !part.all_white_space &&
+                part.trailing_white_space.removable.count == 0 &&
+                part.trailing_white_space.hangable.count == 0 &&
+                part.total_word_separators == 0
+        };
+        if parts.len() == 1 || first.is_rtl() || !mergeable(first) {
+            return (1, first.clone());
+        }
+        let mut line = (**first).clone();
+        let mut count = 1;
+        for part in &parts[1..] {
+            if !Arc::ptr_eq(&line.shaped_text, &part.shaped_text) ||
+                line.glyph_range.end != part.glyph_range.start ||
+                !mergeable(part)
+            {
+                break;
+            }
+            line.glyph_range.end = part.glyph_range.end;
+            line.character_count += part.character_count;
+            line.total_advance += part.total_advance;
+            count += 1;
+        }
+        (
+            count,
+            if count == 1 {
+                first.clone()
+            } else {
+                Arc::new(line)
+            },
+        )
+    }
+
     /// Return the number of glyphs represented by this [`ShapedTextSlice`].
     #[inline]
     pub fn glyph_count(&self) -> usize {
@@ -905,5 +983,37 @@ impl ShapedTextSlicer {
             },
             all_white_space,
         }))
+    }
+}
+
+#[cfg(test)]
+mod compact_lines {
+    use super::*;
+
+    fn part(id: u32) -> Arc<ShapedTextSlice> {
+        let mut text = ShapedText::new(1, false);
+        text.character_count = Utf32CodeUnits(1);
+        text.total_advance = Au(81);
+        text.glyphs.push(GlyphEntry::simple(id, Au(81)));
+        ShapedTextSlicer::new(Arc::new(text))
+            .slice_until_character_offset(Utf32CodeUnits(1), TrailingWhiteSpace::default(), false)
+            .unwrap()
+    }
+
+    #[test]
+    fn compact_simple_line_preserves_order_and_rejects_contextual_entries() {
+        let mut runs = [part(3), part(7), part(9)];
+        let line = ShapedTextSlice::compact_simple_line(&runs).unwrap();
+        assert_eq!(line.total_advance(), Au(243));
+        assert_eq!(line.character_count(), Utf32CodeUnits(3));
+        assert_eq!(line.glyph_count(), 3);
+        assert_eq!(line.shaped_text.glyphs[1].id(), 7);
+        let middle = Arc::get_mut(&mut runs[1]).unwrap();
+        Arc::get_mut(&mut middle.shaped_text).unwrap().glyphs[0] = GlyphEntry::complex(0);
+        assert!(ShapedTextSlice::compact_simple_line(&runs).is_none());
+        runs[1] = part(8);
+        Arc::get_mut(&mut runs[1]).unwrap().all_white_space = true;
+        assert!(ShapedTextSlice::compact_simple_line(&runs).is_none());
+        assert_eq!(line.shaped_text.glyphs[1].id(), 7);
     }
 }

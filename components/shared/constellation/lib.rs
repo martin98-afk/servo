@@ -77,7 +77,7 @@ pub enum EmbedderToConstellationMessage {
     /// A log entry, with the top-level browsing context id and thread name
     LogEntry(Option<ScriptEventLoopId>, Option<String>, LogEntry),
     /// Create a new top level browsing context.
-    NewWebView(ServoUrl, NewWebViewDetails),
+    NewWebView(ServoUrl, NewWebViewDetails, Option<u32>),
     /// Close a top level browsing context.
     CloseWebView(WebViewId),
     /// Set whether a WebView has system focus. This corresponds to the [HTML
@@ -106,6 +106,8 @@ pub enum EmbedderToConstellationMessage {
     /// Evaluate a JavaScript string in the context of a `WebView`. When execution is complete or an
     /// error is encountered, a correpsonding message will be sent to the embedding layer.
     EvaluateJavaScript(WebViewId, JavaScriptEvaluationId, String),
+    /// 一次解析目标文档，避免网页复用时清空和写入被拆到两次绘制。
+    RunJavaScriptBatch(WebViewId, Vec<String>),
     /// Create a memory report and return it via the [`GenericCallback`]
     CreateMemoryReport(GenericCallback<MemoryReportResult>),
     /// Sends the generated image key to the image cache associated with this pipeline.

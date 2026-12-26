@@ -1346,9 +1346,11 @@ impl LayoutThread {
             ua_or_user: &shared_locks.ua_or_user.read(),
         };
 
-        let rayon_pool = STYLE_THREAD_POOL.lock();
-        let rayon_pool = rayon_pool.pool();
-        let rayon_pool = rayon_pool.as_ref();
+        // 互斥保护的是跨文档共用的 Rayon 工作线程和它们的线程局部状态。
+        // 池忙时使用单线程配置已有的本地路径，不在另一个文档的排版后面排队。
+        let pool_guard = STYLE_THREAD_POOL.try_lock();
+        let pool = pool_guard.as_ref().map(|guard| guard.pool());
+        let rayon_pool = pool.as_ref().and_then(|pool| pool.as_ref());
 
         let device_has_changed = std::mem::replace(&mut self.device_has_changed, false);
         let dangerous_root_element = unsafe { root_element.dangerous_style_element() };

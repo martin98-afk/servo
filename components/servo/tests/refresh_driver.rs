@@ -184,6 +184,8 @@ fn test_paints_between_frames_do_not_advance_animations() {
     let animating_webview =
         AnimatingWebView::new_with_manual_refresh_driver(&servo_test, refresh_driver, delegate);
 
+    // 屏幕刷新率提示不能覆盖宿主显式提供的驱动。
+    animating_webview.webview.set_refresh_rate(60.);
     // Only script's timer of its own can still run a few, while no frame starts.
     assert!(animating_webview.frames_run_over_paints() < f64::from(PAINTS / 10));
 }

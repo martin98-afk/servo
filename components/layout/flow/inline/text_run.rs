@@ -194,6 +194,38 @@ impl From<&FontAndScriptInfo> for ShapingOptions {
     }
 }
 
+// 普通段仍独占原来的向量。流式段共享塑形切片表，所有访问只暴露已揭示的前缀。
+#[derive(Clone, Debug, MallocSizeOf)]
+pub(super) struct PlannedRuns {
+    // 同一条严格追加链才共用标记。跨表复用的上限永远是旧文本的下一个安全接缝。
+    #[conditional_malloc_size_of]
+    pub chain: Option<Arc<()>>,
+    pub sealed: usize,
+    #[conditional_malloc_size_of]
+    pub slices: Vec<Arc<ShapedTextSlice>>,
+}
+
+#[derive(Clone, Debug, MallocSizeOf)]
+pub(super) enum RunSlices {
+    Owned(#[conditional_malloc_size_of] Vec<Arc<ShapedTextSlice>>),
+    Visible {
+        #[conditional_malloc_size_of]
+        table: Arc<PlannedRuns>,
+        end: usize,
+    },
+}
+
+impl std::ops::Deref for RunSlices {
+    type Target = [Arc<ShapedTextSlice>];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Owned(runs) => runs,
+            Self::Visible { table, end } => &table.slices[..*end],
+        }
+    }
+}
+
 #[derive(Clone, Debug, MallocSizeOf)]
 pub(crate) struct TextRunSegment {
     /// Information about the font and language used in this text run. This is produced by
@@ -211,8 +243,7 @@ pub(crate) struct TextRunSegment {
     pub break_at_start: bool,
 
     /// The shaped runs within this segment.
-    #[conditional_malloc_size_of]
-    pub runs: Vec<Arc<ShapedTextSlice>>,
+    pub(super) runs: RunSlices,
 
     /// The shaped text that was used to produce this segment. [`Self::runs`] are slices
     /// of this shaped text.
@@ -230,7 +261,7 @@ impl TextRunSegment {
             info,
             byte_range,
             character_range,
-            runs: Vec::new(),
+            runs: RunSlices::Owned(Vec::new()),
             break_at_start: false,
             shaped_text: None,
         }
@@ -292,6 +323,10 @@ impl TextRunSegment {
         if self.break_at_start && soft_wrap_policy == SegmentStartSoftWrapPolicy::FollowLinebreaker
         {
             soft_wrap_policy = SegmentStartSoftWrapPolicy::Force;
+        }
+
+        if super::stable_lines::layout(ifc, text_run, self) {
+            return;
         }
 
         let mut character_range_start = self.character_range.start;
@@ -578,17 +613,42 @@ impl TextRun {
 
         let text_run_text =
             &formatting_context_text[Utf8CodeUnits::to_usize_range(&self.text_range)];
-        let char_iterator = TwoCharsAtATimeIterator::new(text_run_text.chars());
+        // 字体组只证明字形覆盖与脚本一致，方向、样式、塑形与换行仍由本次布局决定。
+        let spans = if bidi_levels.info.is_none() && !parent_style.writing_mode.is_vertical() {
+            font_group.matching_font_spans(
+                &layout_context.font_context,
+                text_run_text,
+                language_for_fallback,
+            )
+        } else {
+            None
+        };
+        // 连续同脚本片段和逐字路径共用下方分段器。公共标点仍按相邻段规则归并。
+        let raw = TwoCharsAtATimeIterator::new(text_run_text.chars())
+            .take(if spans.is_some() { 0 } else { usize::MAX })
+            .map(|(ch, next)| (ch, next, Utf8CodeUnits::length_of_char(ch), 1, None));
+        let char_iterator = spans
+            .into_iter()
+            .flatten()
+            .map(|span| {
+                (
+                    span.first,
+                    None,
+                    Utf8CodeUnits(span.bytes),
+                    span.characters,
+                    Some(span.font),
+                )
+            })
+            .chain(raw);
 
         // The next bytes index of the character within the entire inline formatting context's text.
         let mut next_byte_index = self.text_range.start;
-        for (relative_character_index, (character, next_character)) in char_iterator.enumerate() {
-            // The current character index within the entire inline formatting context's text.
-            let current_character_index = self.run_data.character_range_in_ifc_text.start +
-                Utf32CodeUnits(relative_character_index as u32);
-
+        let mut next_character_index = self.run_data.character_range_in_ifc_text.start;
+        for (character, next_character, bytes, characters, matched) in char_iterator {
+            let current_character_index = next_character_index;
+            next_character_index += Utf32CodeUnits(characters);
             let current_byte_index = next_byte_index;
-            next_byte_index += Utf8CodeUnits::length_of_char(character);
+            next_byte_index += bytes;
 
             if character == '\n' {
                 finish_current_segment(&mut current, &mut results);
@@ -599,7 +659,8 @@ impl TextRun {
                         base_fragment_info: self.base_fragment_info,
                         // The placeholder that is placed after a newline is for the index after that newline.
                         // The newline itself is at the end of the previous line.
-                        character_index: Utf32CodeUnits((relative_character_index + 1) as u32),
+                        character_index: next_character_index -
+                            self.run_data.character_range_in_ifc_text.start,
                     }
                 })));
                 continue;
@@ -640,12 +701,14 @@ impl TextRun {
                 )
             } else {
                 (
-                    font_group.find_by_codepoint(
-                        &layout_context.font_context,
-                        character,
-                        next_character,
-                        language_for_fallback,
-                    ),
+                    matched.or_else(|| {
+                        font_group.find_by_codepoint(
+                            &layout_context.font_context,
+                            character,
+                            next_character,
+                            language_for_fallback,
+                        )
+                    }),
                     Script::from(character),
                     bidi_levels.level(current_byte_index.into()),
                     orientation_from_character(),
@@ -656,11 +719,7 @@ impl TextRun {
             if let Some(current) = current.as_mut() &&
                 current.is_compatible(&font, script, orientation, bidi_level)
             {
-                current.update(
-                    next_byte_index,
-                    current_character_index + Utf32CodeUnits(1),
-                    script,
-                );
+                current.update(next_byte_index, next_character_index, script);
                 continue;
             }
 
@@ -702,7 +761,7 @@ impl TextRun {
             current = Some(TextRunSegment::new(
                 info,
                 current_byte_index..next_byte_index,
-                current_character_index..current_character_index + Utf32CodeUnits(1),
+                current_character_index..next_character_index,
             ));
         }
 

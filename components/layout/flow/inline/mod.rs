@@ -76,6 +76,8 @@ mod line_breaker;
 mod mathml_italics;
 mod shaping_queue;
 mod small_kana;
+mod stable_lines;
+mod stream_plan;
 pub mod text_run;
 pub mod text_transform;
 mod typeset_orientation;
@@ -1845,6 +1847,16 @@ impl InlineFormattingContextLayout<'_> {
             segment_flags,
         );
 
+        self.push_text_item(slice, text_run, info, character_range);
+    }
+
+    fn push_text_item(
+        &mut self,
+        slice: Arc<ShapedTextSlice>,
+        text_run: &TextRun,
+        info: &FontAndScriptInfo,
+        character_range: Range<Utf32CodeUnits>,
+    ) {
         let current_inline_box_identifier = self.current_inline_box_identifier();
         self.push_line_item_to_unbreakable_segment(LineItem::TextRun(
             current_inline_box_identifier,

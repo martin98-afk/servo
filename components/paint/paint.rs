@@ -58,6 +58,7 @@ use webxr::WebXrRegistry;
 
 use crate::InitialPaintState;
 use crate::painter::Painter;
+use crate::refresh_driver::PaintTimers;
 use crate::webview_renderer::UnknownWebView;
 
 /// An option to control what kind of WebRender debugging is enabled while Servo is running.
@@ -131,6 +132,8 @@ pub struct Paint {
     /// 各渲染器共享工作线程和临时内存块，最后一个渲染器退出时即可回收。
     pub(crate) workers: RefCell<Weak<rayon::ThreadPool>>,
     pub(crate) chunk_pool: RefCell<Weak<webrender::ChunkPool>>,
+    pub(crate) timers: RefCell<Weak<PaintTimers>>,
+    pub(crate) shared_bytes: Rc<crate::resources::Resources>,
 
     /// See [`PendingCallbacks`].
     pub(crate) pending_callbacks: PendingCallbacks,
@@ -261,6 +264,8 @@ impl Paint {
             painters: Default::default(),
             workers: Default::default(),
             chunk_pool: Default::default(),
+            timers: Default::default(),
+            shared_bytes: Default::default(),
             pending_callbacks: Default::default(),
             paint_proxy: state.paint_proxy,
             event_loop_waker: state.event_loop_waker,
@@ -414,7 +419,7 @@ impl Paint {
     pub fn webviews_needing_repaint(&self) -> Vec<WebViewId> {
         self.painters
             .iter()
-            .flat_map(|painter| painter.borrow().webviews_needing_repaint())
+            .flat_map(|painter| painter.borrow_mut().webviews_needing_repaint())
             .collect()
     }
 
@@ -479,6 +484,11 @@ impl Paint {
             PaintMessage::PipelineExited(webview_id, pipeline_id, pipeline_exit_source) => {
                 if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
                     painter.notify_pipeline_exited(webview_id, pipeline_id, pipeline_exit_source);
+                }
+            },
+            PaintMessage::WebRenderResourcesReady(id) => {
+                if let Some(mut painter) = self.maybe_painter_mut(id) {
+                    painter.drain_parked_resources(true);
                 }
             },
             PaintMessage::NewWebRenderFrameReady(..) => {
@@ -750,6 +760,13 @@ impl Paint {
             .set_webview_hidden(webview_id, true)
     }
 
+    /// 仅调整对应绘图上下文的默认动画时钟，不干预外部刷新驱动。
+    pub fn set_refresh_rate(&self, webview_id: WebViewId, hz: f64) {
+        self.painter(webview_id.into())
+            .refresh_driver
+            .set_refresh_rate(hz);
+    }
+
     pub fn set_hidpi_scale_factor(
         &self,
         webview_id: WebViewId,
@@ -768,11 +785,25 @@ impl Paint {
         layout: &[(WebViewId, DeviceIntRect)],
     ) -> Result<(), SharedViewportError> {
         let (first, _) = layout.first().ok_or(SharedViewportError::Empty)?;
-        self.apply_shared_viewports(*first, size, layout)
+        self.apply_shared_viewports(*first, size, layout, false)
     }
 
     pub fn park_shared_viewports(&self, id: WebViewId) -> Result<(), SharedViewportError> {
-        self.apply_shared_viewports(id, PhysicalSize::new(1, 1), &[])
+        self.apply_shared_viewports(id, PhysicalSize::new(1, 1), &[], false)
+    }
+
+    pub fn sync_shared_viewports(
+        &self,
+        id: WebViewId,
+        size: PhysicalSize<u32>,
+        layout: &[(WebViewId, DeviceIntRect)],
+    ) -> Result<(), SharedViewportError> {
+        let size = if layout.is_empty() {
+            PhysicalSize::new(1, 1)
+        } else {
+            size
+        };
+        self.apply_shared_viewports(id, size, layout, true)
     }
 
     fn apply_shared_viewports(
@@ -780,13 +811,21 @@ impl Paint {
         id: WebViewId,
         size: PhysicalSize<u32>,
         layout: &[(WebViewId, DeviceIntRect)],
+        sync_visibility: bool,
     ) -> Result<(), SharedViewportError> {
         if self.shutdown_state() != ShutdownState::NotShuttingDown {
             return Err(SharedViewportError::ContextUnavailable);
         }
         self.maybe_painter_mut(id.into())
             .ok_or(SharedViewportError::ContextUnavailable)?
-            .set_shared_viewports(size, layout)
+            .set_shared_viewports(size, layout, sync_visibility)
+    }
+
+    /// 仅调整分区内的根变换，不向脚本发送 resize。
+    pub fn set_shared_band(&self, id: WebViewId, offset: u32, extent: u32) -> bool {
+        self.shutdown_state() == ShutdownState::NotShuttingDown &&
+            self.maybe_painter_mut(id.into())
+                .is_some_and(|mut painter| painter.set_shared_band(id, offset, extent))
     }
 
     pub fn resize_rendering_context(&self, webview_id: WebViewId, new_size: PhysicalSize<u32>) {
@@ -821,6 +860,42 @@ impl Paint {
     pub fn render(&self, webview_id: WebViewId) -> Option<DeviceIntRect> {
         self.painter_mut(webview_id.into())
             .render(&self.time_profiler_chan)
+    }
+
+    pub fn set_shared_frame_pacing(&self, id: WebViewId, enabled: bool) {
+        self.painter_mut(id.into()).set_shared_frame_pacing(enabled);
+    }
+
+    pub fn shared_frame_stats(&self, id: WebViewId) -> [u64; 3] {
+        self.painter(id.into()).pacing_stats
+    }
+
+    pub fn shared_byte_stats(&self) -> [u64; 2] {
+        self.shared_bytes.stats()
+    }
+
+    pub fn retained_scene_stats(&self, webview_id: WebViewId) -> [u64; 5] {
+        self.painter(webview_id.into()).retained.stats
+    }
+
+    /// 仅查询本地渲染器，不向场景构建线程发起同步请求。
+    pub fn renderer_bytes(&self, id: WebViewId) -> [u64; 5] {
+        let painter = self.painter(id.into());
+        let Some(renderer) = painter.webrender_renderer.as_ref() else {
+            return [0; 5];
+        };
+        let report = renderer.report_memory(std::ptr::null_mut());
+        [
+            report.picture_tile_textures as u64,
+            (report.atlas_textures + report.standalone_textures) as u64,
+            (report.render_target_textures + report.depth_target_textures) as u64,
+            (report.texture_upload_pbos + report.upload_staging_textures) as u64,
+            (report.vertex_data_textures + report.swap_chain + report.render_texture_hosts) as u64,
+        ]
+    }
+
+    pub fn geometry_pending(&self, webview_id: WebViewId) -> bool {
+        self.painter(webview_id.into()).geometry_pending()
     }
 
     pub fn has_pending_frames(&self, webview_id: WebViewId) -> bool {

@@ -3,7 +3,6 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -14,7 +13,7 @@ use servo_base::id::WebViewId;
 use servo_config::prefs;
 use webrender_api::{ColorF, PropertyBindingKey, PropertyValue};
 
-use crate::refresh_driver::TimerRefreshDriver;
+use crate::refresh_driver::PaintTimers;
 use crate::webview_renderer::WebViewRenderer;
 
 /// The amount of the time the caret blinks before ceasing, in order to preserve power. User
@@ -31,20 +30,17 @@ pub(crate) const CARET_BLINK_TIMEOUT: Duration = Duration::from_secs(30);
 /// currently) nor animations due to touch events such as fling.
 pub(crate) struct WebContentAnimator {
     event_loop_waker: Box<dyn EventLoopWaker>,
-    timer_refresh_driver: Rc<TimerRefreshDriver>,
+    timers: Arc<PaintTimers>,
     caret_visible: Cell<bool>,
     timer_scheduled: Cell<bool>,
     need_update: Arc<AtomicBool>,
 }
 
 impl WebContentAnimator {
-    pub(crate) fn new(
-        event_loop_waker: Box<dyn EventLoopWaker>,
-        timer_refresh_driver: Rc<TimerRefreshDriver>,
-    ) -> Self {
+    pub(crate) fn new(event_loop_waker: Box<dyn EventLoopWaker>, timers: Arc<PaintTimers>) -> Self {
         Self {
             event_loop_waker,
-            timer_refresh_driver,
+            timers,
             caret_visible: Cell::new(true),
             timer_scheduled: Default::default(),
             need_update: Default::default(),
@@ -61,12 +57,14 @@ impl WebContentAnimator {
         };
 
         let event_loop_waker = self.event_loop_waker.clone();
-        let need_update = self.need_update.clone();
-        self.timer_refresh_driver.queue_timer(
+        let need_update = Arc::downgrade(&self.need_update);
+        self.timers.queue_timer(
             caret_blink_time,
             Box::new(move || {
-                need_update.store(true, Ordering::Relaxed);
-                event_loop_waker.wake();
+                if let Some(update) = need_update.upgrade() {
+                    update.store(true, Ordering::Relaxed);
+                    event_loop_waker.wake();
+                }
             }),
         );
         self.timer_scheduled.set(true);

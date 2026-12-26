@@ -2,12 +2,12 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::{Cell, LazyCell, RefCell};
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{RecvTimeoutError, Sender};
 use embedder_traits::{EventLoopWaker, RefreshDriver};
@@ -33,22 +33,56 @@ pub(crate) struct BaseRefreshDriver {
     observers: RefCell<Vec<Rc<dyn RefreshDriverObserver>>>,
     /// The implementation of the [`RefreshDriver`]. By default this is a simple timer, but the
     /// embedder can install a custom driver, such as one that is run via the hardware vsync signal.
-    refresh_driver: Rc<dyn RefreshDriver>,
+    refresh_driver: Option<Rc<dyn RefreshDriver>>,
+    timers: Arc<PaintTimers>,
+    period: Cell<Option<Duration>>,
+    deadline: Cell<Option<Instant>>,
 }
 
 impl BaseRefreshDriver {
     pub(crate) fn new(
         event_loop_waker: Box<dyn EventLoopWaker>,
         refresh_driver: Option<Rc<dyn RefreshDriver>>,
-        timer_refresh_driver: &LazyCell<Rc<TimerRefreshDriver>>,
+        timers: Arc<PaintTimers>,
     ) -> Self {
-        let refresh_driver = refresh_driver.unwrap_or_else(|| (**timer_refresh_driver).clone());
         Self {
             waiting_for_frame: Arc::new(AtomicBool::new(false)),
             event_loop_waker,
             observers: Default::default(),
             refresh_driver,
+            timers,
+            period: Cell::new(None),
+            deadline: Cell::new(None),
         }
+    }
+
+    pub(crate) fn tick_due(&self) -> bool {
+        !self.observers.borrow().is_empty() && !self.waiting_for_frame.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn uses_timer(&self) -> bool {
+        self.refresh_driver.is_none()
+    }
+
+    pub(crate) fn set_refresh_rate(&self, hz: f64) {
+        let period = (23.0..=360.0)
+            .contains(&hz)
+            .then(|| Duration::from_secs_f64(1.0 / hz));
+        if self.period.replace(period) != period {
+            self.deadline.set(None);
+        }
+    }
+
+    fn frame_delay(&self) -> Duration {
+        let Some(period) = self.period.get() else {
+            return Duration::from_millis(1000 / 120);
+        };
+        // 沿上次目标时间排程，避免把每帧的唤醒延迟累加到周期里。超时后不追帧。
+        let now = Instant::now();
+        let next = self.deadline.get().unwrap_or(now) + period;
+        let next = if next <= now { now + period } else { next };
+        self.deadline.set(Some(next));
+        next - now
     }
 
     pub(crate) fn add_observer(&self, observer: Rc<dyn RefreshDriverObserver>) {
@@ -89,12 +123,20 @@ impl BaseRefreshDriver {
     fn observe_next_frame(&self) {
         self.waiting_for_frame.store(true, Ordering::Relaxed);
 
-        let waiting_for_frame = self.waiting_for_frame.clone();
+        // 计时线程由多个上下文共用，关闭某一页后丢弃它尚未到期的唤醒。
+        let waiting_for_frame = Arc::downgrade(&self.waiting_for_frame);
         let event_loop_waker = self.event_loop_waker.clone_box();
-        self.refresh_driver.observe_next_frame(Box::new(move || {
-            waiting_for_frame.store(false, Ordering::Relaxed);
-            event_loop_waker.wake();
-        }));
+        let callback = Box::new(move || {
+            if let Some(waiting) = waiting_for_frame.upgrade() {
+                waiting.store(false, Ordering::Relaxed);
+                event_loop_waker.wake();
+            }
+        });
+        if let Some(driver) = &self.refresh_driver {
+            driver.observe_next_frame(callback);
+        } else {
+            self.timers.queue_timer(self.frame_delay(), callback);
+        }
     }
 
     /// Whether or not the renderer should trigger a message to the embedder to request a
@@ -205,12 +247,12 @@ enum TimerThreadMessage {
 /// It would be nice to integrate this somehow into the embedder thread, but it would
 /// require both some communication with the embedder and for all embedders to be well
 /// behave respecting wakeup timeouts -- a bit too much to ask at the moment.
-pub(crate) struct TimerRefreshDriver {
+pub(crate) struct PaintTimers {
     sender: Sender<TimerThreadMessage>,
     join_handle: Option<JoinHandle<()>>,
 }
 
-impl Default for TimerRefreshDriver {
+impl Default for PaintTimers {
     fn default() -> Self {
         let (sender, receiver) = crossbeam_channel::unbounded::<TimerThreadMessage>();
         let join_handle = thread::Builder::new()
@@ -220,6 +262,11 @@ impl Default for TimerRefreshDriver {
 
                 loop {
                     let recv_result = match scheduler.next_deadline() {
+                        // 多页同时提交新请求时，先分发已经到期的回调。
+                        Some(deadline) if deadline <= Instant::now() => {
+                            scheduler.dispatch_completed_timers();
+                            continue;
+                        },
                         Some(deadline) => receiver.recv_deadline(deadline),
                         None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
                     };
@@ -243,7 +290,7 @@ impl Default for TimerRefreshDriver {
     }
 }
 
-impl TimerRefreshDriver {
+impl PaintTimers {
     pub(crate) fn queue_timer(&self, duration: Duration, callback: BoxedTimerCallback) {
         let _ = self
             .sender
@@ -254,14 +301,7 @@ impl TimerRefreshDriver {
     }
 }
 
-impl RefreshDriver for TimerRefreshDriver {
-    fn observe_next_frame(&self, new_start_frame_callback: Box<dyn Fn() + Send + 'static>) {
-        const FRAME_DURATION: Duration = Duration::from_millis(1000 / 120);
-        self.queue_timer(FRAME_DURATION, new_start_frame_callback);
-    }
-}
-
-impl Drop for TimerRefreshDriver {
+impl Drop for PaintTimers {
     fn drop(&mut self) {
         let _ = self.sender.send(TimerThreadMessage::Quit);
         if let Some(join_handle) = self.join_handle.take() {

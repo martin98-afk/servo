@@ -249,6 +249,7 @@ impl WebView {
                     .send(EmbedderToConstellationMessage::NewWebView(
                         url.into(),
                         new_webview_details,
+                        builder.local_script_group,
                     ));
             },
         }
@@ -529,7 +530,51 @@ impl WebView {
         views: &[(&WebView, DeviceIntRect)],
     ) -> Result<(), crate::SharedViewportError> {
         let (first, _) = views.first().ok_or(crate::SharedViewportError::Empty)?;
-        let context = first.rendering_context();
+        let layout = first.shared_viewport_layout(views)?;
+        first.servo().paint().set_shared_viewports(size, &layout)
+    }
+
+    /// 将本上下文的可见页面与区域一次同步到根显示列表。省略的页面隐藏，
+    /// 列出的页面恢复显示。空列表将画布收缩至 1×1，不改变各页布局尺寸。
+    /// 仅适用于拥有整个上下文的宿主。校验或扩容失败时不改变页面可见性。
+    pub fn sync_shared_viewports(
+        &self,
+        size: PhysicalSize<u32>,
+        views: &[(&WebView, DeviceIntRect)],
+    ) -> Result<(), crate::SharedViewportError> {
+        let layout = self.shared_viewport_layout(views)?;
+        self.servo()
+            .paint()
+            .sync_shared_viewports(self.id(), size, &layout)
+    }
+
+    /// 宿主收到重绘通知后会消费共享画布的每个就绪帧时才可启用。
+    /// 暂停绘制前关闭，否则后续脚本帧可能等待宿主合成。
+    pub fn set_shared_frame_pacing(&self, enabled: bool) {
+        self.servo()
+            .paint()
+            .set_shared_frame_pacing(self.id(), enabled);
+    }
+
+    /// 返回画布累计的延后、合并、提交脚本帧请求数。
+    pub fn shared_frame_stats(&self) -> [u64; 3] {
+        self.servo().paint().shared_frame_stats(self.id())
+    }
+
+    /// 为外部滚动的长文档指定合成起点和内容高度，单位为物理像素。
+    /// 保持 DOM 视口和共享分区尺寸不变。传入两个零撤销位移。
+    /// 宿主应在待合成帧完成后再读取像素或派发定位输入。
+    pub fn set_shared_band(&self, offset: u32, extent: u32) -> bool {
+        self.servo()
+            .paint()
+            .set_shared_band(self.id(), offset, extent)
+    }
+
+    fn shared_viewport_layout(
+        &self,
+        views: &[(&WebView, DeviceIntRect)],
+    ) -> Result<Vec<(WebViewId, DeviceIntRect)>, crate::SharedViewportError> {
+        let context = self.rendering_context();
         let mut layout = Vec::with_capacity(views.len());
         for (view, rect) in views {
             if !Rc::ptr_eq(&context, &view.rendering_context()) {
@@ -537,7 +582,7 @@ impl WebView {
             }
             layout.push((view.id(), *rect));
         }
-        first.servo().paint().set_shared_viewports(size, &layout)
+        Ok(layout)
     }
 
     /// 仅在所有页面隐藏时将共享画布收缩至 1×1，保留各页原有布局。
@@ -565,6 +610,11 @@ impl WebView {
     /// Get the HiDPI scale factor for this [`WebView`].
     pub fn hidpi_scale_factor(&self) -> Scale<f32, DeviceIndependentPixel, DevicePixel> {
         self.inner().hidpi_scale_factor
+    }
+
+    /// 设置此页所在绘图上下文的屏幕刷新率。自定义刷新驱动优先，传入 0 恢复默认。
+    pub fn set_refresh_rate(&self, hz: f64) {
+        self.servo().paint().set_refresh_rate(self.id(), hz);
     }
 
     /// Set the HiDPI scale factor for this [`WebView`].
@@ -842,6 +892,27 @@ impl WebView {
         damage
     }
 
+    /// 整个引擎内静态图像和字体的重复上传次数与累计复用字节数。
+    pub fn shared_byte_stats(&self) -> [u64; 2] {
+        self.servo().paint().shared_byte_stats()
+    }
+
+    /// 按画布统计根列表沿用、回放、构建次数和内容列表沿用、检查次数。
+    pub fn retained_scene_stats(&self) -> [u64; 5] {
+        self.servo().paint().retained_scene_stats(self.id())
+    }
+
+    /// 当前物理画布的 WebRender 字节估算，依次为图块、图集和独立纹理、
+    /// 渲染及深度目标、上传缓冲、顶点等其他纹理。不含宿主附件与驱动开销。
+    pub fn renderer_bytes(&self) -> [u64; 5] {
+        self.servo().paint().renderer_bytes(self.id())
+    }
+
+    /// 等待最近一次分区或绘制带提交。其后到达的正文动画不阻塞该次几何交付。
+    pub fn shared_geometry_pending(&self) -> bool {
+        self.servo().paint().geometry_pending(self.id())
+    }
+
     /// 分区变更后等显示列表抵达再按新区域分发像素。
     pub fn has_pending_frames(&self) -> bool {
         self.servo().paint().has_pending_frames(self.id())
@@ -864,6 +935,16 @@ impl WebView {
             script.to_string(),
             Box::new(callback),
         );
+    }
+
+    /// 在同一个脚本任务中按顺序执行独立脚本，不收集返回值。
+    /// 无有效文档时丢弃整批。脚本错误不会回滚或中断后续脚本。
+    pub fn run_javascript_batch(&self, scripts: Vec<String>) {
+        if !scripts.is_empty() {
+            self.servo().constellation_proxy().send(
+                EmbedderToConstellationMessage::RunJavaScriptBatch(self.id(), scripts),
+            );
+        }
     }
 
     /// Asynchronously take a screenshot of the [`WebView`] contents, given a `rect` or the whole
@@ -1243,6 +1324,7 @@ impl WebViewTrait for ServoRendererWebView {
 
 /// Builder for creating a [`WebView`].
 pub struct WebViewBuilder {
+    local_script_group: Option<u32>,
     servo: Servo,
     rendering_context: Rc<dyn RenderingContext>,
     delegate: Rc<dyn WebViewDelegate>,
@@ -1263,6 +1345,7 @@ impl WebViewBuilder {
     /// use `rendering_context` to paint its contents.
     pub fn new(servo: &Servo, rendering_context: Rc<dyn RenderingContext>) -> Self {
         Self {
+            local_script_group: None,
             servo: servo.clone(),
             rendering_context,
             url: None,
@@ -1291,6 +1374,18 @@ impl WebViewBuilder {
     /// in the [`WebView`] being created.
     pub fn delegate(mut self, delegate: Rc<dyn WebViewDelegate>) -> Self {
         self.delegate = delegate;
+        self
+    }
+
+    /// 仅供同一信任边界内的本地静态文档使用。允许同一绘图上下文中同样
+    /// 选择加入的初始 file 文档复用脚本线程。长任务会阻塞同组文档。
+    pub fn share_local_script_thread(self) -> Self {
+        self.local_script_group(0)
+    }
+
+    /// 在同一个 Painter 内划分本地脚本调度组。仅适用于受信任的初始文件文档。
+    pub fn local_script_group(mut self, group: u32) -> Self {
+        self.local_script_group = Some(group);
         self
     }
 

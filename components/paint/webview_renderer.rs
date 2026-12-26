@@ -105,6 +105,9 @@ pub(crate) struct WebViewRenderer {
     /// The rectangle of the [`WebView`] in device pixels, which is the viewport.
     pub rect: DeviceRect,
     viewport_mode: ViewportMode,
+    // 长文档由宿主滚动，分区仍限定物理输出范围。只移动根变换，不重排 DOM。
+    pub(crate) band_offset: u32,
+    pub(crate) band_extent: u32,
     /// Tracks details about each active pipeline that `Paint` knows about.
     pub pipelines: FxHashMap<PipelineId, PipelineDetails>,
     /// Pending scroll/zoom events.
@@ -174,6 +177,8 @@ impl WebViewRenderer {
             hidpi_scale_factor: Scale::new(hidpi_scale_factor.0),
             hidden: false,
             viewport_mode: ViewportMode::Full,
+            band_offset: 0,
+            band_extent: 0,
             animating: false,
             viewport_description: Default::default(),
             screen_size: viewport_details.device_size,
@@ -1201,6 +1206,10 @@ impl WebViewRenderer {
         }
         let was_hidden = self.hidden();
         self.viewport_mode = mode;
+        if mode == ViewportMode::Full {
+            self.band_offset = 0;
+            self.band_extent = 0;
+        }
         let old_rect = std::mem::replace(&mut self.rect, rect);
         self.webview.set_viewport_region(match mode {
             ViewportMode::Full => None,
@@ -1267,11 +1276,20 @@ impl WebViewRenderer {
 
     /// Get the transform applied for pinch zooming of this [`WebViewRenderer`].
     pub(crate) fn pinch_zoom_transform(&self) -> LayoutTransform {
-        LayoutTransform::from_untyped(&self.pinch_zoom.transform().to_untyped().to_3d())
+        let mut transform =
+            LayoutTransform::from_untyped(&self.pinch_zoom.transform().to_untyped().to_3d());
+        if self.band_offset != 0 {
+            let scale = self
+                .device_pixels_per_page_pixel_not_including_pinch_zoom()
+                .get();
+            transform.m42 -= self.band_offset as f32 / scale;
+        }
+        transform
     }
 
     pub(crate) fn root_transform(&self) -> LayoutTransform {
-        let pinch_zoom_transform = self.pinch_zoom.transform().to_untyped();
+        let mut pinch_zoom_transform = self.pinch_zoom.transform().to_untyped();
+        pinch_zoom_transform.m32 -= self.band_offset as f32;
         let device_pixels_per_page_pixel_not_including_pinch_zoom = self
             .device_pixels_per_page_pixel_not_including_pinch_zoom()
             .get();

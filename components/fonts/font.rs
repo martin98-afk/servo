@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::ops::Deref;
@@ -227,7 +228,11 @@ impl malloc_size_of::MallocSizeOf for CachedShapeData {
         let shaped_text_size = self
             .shaped_text
             .iter()
-            .map(|(key, value)| key.size_of(ops) + (*value).size_of(ops))
+            .map(|(key, value)| {
+                key.0.text.len() +
+                    std::mem::size_of_val(key.0.font_features.as_ref()) +
+                    (*value).size_of(ops)
+            })
             .sum::<usize>();
         self.glyph_advances.size_of(ops) +
             self.glyph_bounds.size_of(ops) +
@@ -941,37 +946,111 @@ impl ShapingOptions {
     }
 }
 
+// 逐字增长的长段落原本按每个历史长度各留一份完整塑形结果。
+// 只淘汰最近使用、特性完全相同的短前缀，已布局的片段仍由自身的 Arc 保活。
+fn replace_growing_shape<T>(
+    cache: &mut LruCache<ShapeCacheEntry, T>,
+    entry: ShapeCacheEntry,
+    value: T,
+) {
+    if let Some((last, _)) = cache.iter().next_back() &&
+        last.0.text.len() >= 96 &&
+        entry.0.text.len() > last.0.text.len() &&
+        entry.0.text.starts_with(last.0.text.as_ref())
+    {
+        let current = &entry.0;
+        let prefix = ShapeKey {
+            text: Cow::Borrowed(&current.text[..last.0.text.len()]),
+            letter_spacing: current.letter_spacing,
+            word_spacing: current.word_spacing,
+            script: current.script,
+            language: current.language.clone(),
+            language_override: current.language_override,
+            font_features: Cow::Borrowed(&current.font_features),
+            flags: current.flags,
+        };
+        if last.0 == prefix {
+            cache.remove(&prefix);
+        }
+    }
+    cache.insert(entry, value);
+}
+
 /// An entry in the shape cache.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct ShapeCacheEntry {
-    text: String,
+struct ShapeCacheEntry(ShapeKey<'static>);
+
+// 缓存只持有自有数据，查询键借用布局片段。两者使用同一份相等和哈希实现。
+impl<'a> std::borrow::Borrow<ShapeKey<'a>> for ShapeCacheEntry {
+    fn borrow(&self) -> &ShapeKey<'a> {
+        &self.0
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct ShapeKey<'a> {
+    text: Cow<'a, str>,
     letter_spacing: Au,
     word_spacing: Au,
     script: Script,
     language: Atom,
     language_override: Option<Tag>,
-    font_features: Box<[(Tag, u32)]>,
+    font_features: Cow<'a, [(Tag, u32)]>,
     flags: ShapingFlags,
 }
 
 impl Font {
+    /// 一次塑形尚未全部揭示的普通正文。仅在每个边界均可独立截断时返回。
+    pub fn shape_independent_han(
+        &self,
+        text: &str,
+        options: &ShapingOptions,
+    ) -> Option<(ShapedText, bool)> {
+        self.shape_han_run(text, options, false)
+    }
+
+    /// 标点只在布局层另行验证实际断点时准入。仍须证明逐字簇和拼接安全性。
+    pub fn shape_han_run(
+        &self,
+        text: &str,
+        options: &ShapingOptions,
+        punctuation: bool,
+    ) -> Option<(ShapedText, bool)> {
+        if options.flags.intersects(
+            ShapingFlags::RTL_FLAG | ShapingFlags::TOP_TO_BOTTOM | ShapingFlags::KEEP_ALL_FLAG,
+        ) || options.script != Script::Han
+            || !text.chars().all(|c| {
+                ('\u{4e00}'..='\u{9fff}').contains(&c)
+                    || (punctuation && matches!(c, '，' | '。' | '、' | '：' | '；' | '？' | '！'))
+            })
+        {
+            return None;
+        }
+        let features: SmallVec<[_; 8]> =
+            compute_used_font_features(options, self.template.borrow().font_face_rule.as_deref())
+                .collect();
+        self.shaper
+            .get_or_init(|| Shaper::new(self))
+            .shape_independent_han(self, text, options, &features)
+    }
+
     #[servo_tracing::instrument(name = "Font::shape_text", skip_all)]
     pub fn shape_text(&self, text: &str, options: &ShapingOptions) -> Arc<ShapedText> {
-        let font_features: Box<[(Tag, u32)]> =
+        let font_features: SmallVec<[(Tag, u32); 8]> =
             compute_used_font_features(options, self.template.borrow().font_face_rule.as_deref())
                 .collect();
 
         let mut lookup_key = None;
         if text.len() <= MAXIMUM_SHAPE_CACHE_STRING_BYTE_LENGTH {
-            let key = ShapeCacheEntry {
-                text: text.to_owned(),
+            let key = ShapeKey {
+                text: Cow::Borrowed(text),
                 letter_spacing: options.letter_spacing,
                 word_spacing: options.word_spacing,
                 script: options.script,
                 language: options.language.clone(),
                 language_override: options.language_override,
                 flags: options.flags,
-                font_features: font_features.clone(),
+                font_features: Cow::Borrowed(&font_features),
             };
 
             if let Some(shaped_text) = self.cached_shape_data.write().shaped_text.get(&key) {
@@ -988,8 +1067,19 @@ impl Font {
         ));
 
         if let Some(lookup_key) = lookup_key {
+            // 仅在未命中时复制文本并接管特性。字体、语言和字距始终参与判定。
+            let entry = ShapeCacheEntry(ShapeKey {
+                text: Cow::Owned(lookup_key.text.into_owned()),
+                letter_spacing: lookup_key.letter_spacing,
+                word_spacing: lookup_key.word_spacing,
+                script: lookup_key.script,
+                language: lookup_key.language,
+                language_override: lookup_key.language_override,
+                flags: lookup_key.flags,
+                font_features: Cow::Owned(font_features.into_vec()),
+            });
             let mut cache = self.cached_shape_data.write();
-            cache.shaped_text.insert(lookup_key, shaped_text.clone());
+            replace_growing_shape(&mut cache.shaped_text, entry, shaped_text.clone());
         }
 
         shaped_text
@@ -1159,6 +1249,165 @@ pub struct FontGroup {
     /// It's unclear if this is the right thing to do. Perhaps fallbacks should
     /// always be stored here as it's quite likely that they will be used again.
     fallbacks: RwLock<HashMap<FallbackKey, FontRef>>,
+    // 字体组绑定完整样式和模板列表。Web 字体加载会使整组失效。
+    // 仅缓存 CSS 家族查找，系统后备仍须逐次按语言、字形及呈现偏好校验。
+    family_matches: RwLock<FxHashMap<u32, Option<FontRef>>>,
+    uniform: RwLock<UniformRunCache>,
+}
+
+// 每组只记一个原文前缀。后备字体表发生替换时同时废弃已验证的覆盖范围。
+#[derive(Default, MallocSizeOf)]
+struct UniformRunCache {
+    revision: usize,
+    run: Option<(Language, String, Vec<FontSpan>)>,
+}
+
+/// 对同一脚本和字体的连续字符，只需向分段器提交一次。计数均相对于本段。
+#[derive(Clone, MallocSizeOf)]
+pub struct FontSpan {
+    pub first: char,
+    pub font: FontRef,
+    pub bytes: u32,
+    pub characters: u32,
+}
+
+fn uniform_class(ch: char) -> Option<Script> {
+    match ch {
+        '\u{4e00}'..='\u{9fff}' => Some(Script::Han),
+        'A'..='Z' | 'a'..='z' => Some(Script::Latin),
+        ' ' |
+        '0'..='9' |
+        ',' |
+        '.' |
+        ':' |
+        ';' |
+        '?' |
+        '!' |
+        '，' |
+        '。' |
+        '、' |
+        '：' |
+        '；' |
+        '？' |
+        '！' => Some(Script::Common),
+        _ => None,
+    }
+}
+
+impl FontGroup {
+    fn remember_fallback(&self, key: FallbackKey, font: FontRef) {
+        let mut fallbacks = self.fallbacks.write();
+        if fallbacks.get(&key) != Some(&font) {
+            let mut cache = self.uniform.write();
+            cache.revision = cache.revision.wrapping_add(1);
+            cache.run = None;
+            fallbacks.insert(key, font);
+        }
+    }
+
+    /// 仅用于横排、单一方向的普通正文。选择符、组合标记等必须交回逐字路径。
+    /// 按原文核对旧前缀，只为尾部匹配字体，不缓存字形、断行选择或排版结果。
+    pub fn matching_font_spans(
+        &self,
+        context: &FontContext,
+        text: &str,
+        language: Language,
+    ) -> Option<Vec<FontSpan>> {
+        if !(24..=16384).contains(&text.len()) {
+            return None;
+        }
+        let (revision, start, mut spans) = {
+            let cache = self.uniform.read();
+            match &cache.run {
+                Some((lang, prefix, spans)) if language == *lang && text.starts_with(prefix) => {
+                    if prefix.len() == text.len() {
+                        return Some(spans.clone());
+                    }
+                    (cache.revision, prefix.len(), spans.clone())
+                },
+                _ => (cache.revision, 0, Vec::new()),
+            }
+        };
+        let suffix = &text[start..];
+        if !suffix.chars().all(|ch| uniform_class(ch).is_some()) {
+            return None;
+        }
+        for ch in suffix.chars() {
+            let font = self.find_by_codepoint(context, ch, None, language)?;
+            if let Some(last) = spans.last_mut() &&
+                last.font == font &&
+                uniform_class(last.first) == uniform_class(ch)
+            {
+                last.bytes += ch.len_utf8() as u32;
+                last.characters += 1;
+            } else {
+                if spans.len() >= 256 {
+                    return None;
+                }
+                spans.push(FontSpan {
+                    first: ch,
+                    font,
+                    bytes: ch.len_utf8() as u32,
+                    characters: 1,
+                });
+            }
+        }
+        let mut cache = self.uniform.write();
+        if cache.revision != revision {
+            return None;
+        }
+        if let Some((lang, prefix, previous)) = &mut cache.run &&
+            *lang == language &&
+            prefix.len() == start &&
+            text.starts_with(&*prefix)
+        {
+            prefix.push_str(suffix);
+            previous.clone_from(&spans);
+        } else {
+            cache.run = Some((language, text.to_owned(), spans.clone()));
+        }
+        Some(spans)
+    }
+}
+
+#[test]
+fn uniform_run_excludes_context_sensitive_text() {
+    for ch in [
+        '\u{fe0f}',
+        '\u{3000}',
+        '\t',
+        '\n',
+        '\u{200d}',
+        'א',
+        '\u{1f98a}',
+        '\u{0301}',
+    ] {
+        assert_eq!(uniform_class(ch), None);
+    }
+    for ch in ('\u{4e00}'..='\u{9fff}')
+        .chain('A'..='Z')
+        .chain('a'..='z')
+        .chain(" 0123456789,.:;?!，。、：；？！".chars())
+    {
+        assert_eq!(uniform_class(ch), Some(Script::from(ch)));
+    }
+}
+
+// Unicode 码点占低 21 位，避免同一字符的文本和表情呈现互相污染。
+fn family_match_key(character: char, presentation: EmojiPresentationPreference) -> u32 {
+    u32::from(character) | ((presentation as u32) << 21)
+}
+
+#[test]
+fn family_match_distinguishes_variants() {
+    use EmojiPresentationPreference::{Emoji, None, Text};
+    assert_ne!(family_match_key('0', Text), family_match_key('0', Emoji));
+    assert_ne!(family_match_key('0', None), family_match_key('0', Text));
+    assert_ne!(family_match_key('中', None), family_match_key('文', None));
+    assert_ne!(
+        family_match_key(char::MAX, None),
+        family_match_key('0', Emoji)
+    );
 }
 
 impl FontGroup {
@@ -1174,6 +1423,8 @@ impl FontGroup {
             descriptor,
             families,
             fallbacks: Default::default(),
+            family_matches: Default::default(),
+            uniform: Default::default(),
         }
     }
 
@@ -1224,11 +1475,27 @@ impl FontGroup {
         let char_in_template =
             |template: FontTemplateRef| template.char_in_unicode_range(options.character);
 
-        if let Some(font) = self.find(
-            font_context,
-            &char_in_template,
-            &font_has_glyph_and_presentation,
-        ) {
+        let key = family_match_key(codepoint, options.presentation_preference);
+        let (cached, admit) = {
+            let matches = self.family_matches.read();
+            (matches.get(&key).cloned(), matches.len() < 512)
+        };
+        let matched = cached.unwrap_or_else(|| {
+            // 加载字体可能触发其他缓存操作，不在锁内调用。满额后停止收录新字符。
+            let font = self.find(
+                font_context,
+                &char_in_template,
+                &font_has_glyph_and_presentation,
+            );
+            if admit {
+                let mut matches = self.family_matches.write();
+                if matches.len() < 512 {
+                    matches.insert(key, font.clone());
+                }
+            }
+            font
+        });
+        if let Some(font) = matched {
             return font_or_synthesized_small_caps(font);
         }
 
@@ -1261,7 +1528,7 @@ impl FontGroup {
         ) {
             let fallback = font_or_synthesized_small_caps(font);
             if let Some(fallback) = fallback.clone() {
-                self.fallbacks.write().insert(fallback_key, fallback);
+                self.remember_fallback(fallback_key, fallback);
             }
             return fallback;
         }
@@ -1275,7 +1542,7 @@ impl FontGroup {
         {
             let fallback_font = font_or_synthesized_small_caps(fallback_font);
             if let Some(fallback_font) = fallback_font.clone() {
-                self.fallbacks.write().insert(fallback_key, fallback_font);
+                self.remember_fallback(fallback_key, fallback_font);
             }
             return fallback_font;
         }
@@ -1823,4 +2090,63 @@ impl FontTableBaselines {
             mathematical: math_tag_index.and_then(coordinate),
         })
     }
+}
+
+#[test]
+fn borrowed_shape_key_matches_only_identical_runs() {
+    let mut cache = LruCache::new(4);
+    let mut key = ShapeKey {
+        text: Cow::Borrowed("中文 AV"),
+        letter_spacing: Au(0),
+        word_spacing: Au(0),
+        script: Script::Latin,
+        language: Atom::from("zh"),
+        language_override: None,
+        font_features: Cow::Borrowed(&[]),
+        flags: ShapingFlags::empty(),
+    };
+    cache.insert(
+        ShapeCacheEntry(ShapeKey {
+            text: Cow::Owned(key.text.to_string()),
+            font_features: Cow::Owned(Vec::new()),
+            ..key.clone()
+        }),
+        1,
+    );
+    let text = key.text.to_string();
+    let mut query = key.clone();
+    query.text = Cow::Borrowed(&text);
+    assert_eq!(cache.get(&query), Some(&1));
+    query.font_features = Cow::Owned(vec![(Tag::new(b"kern"), 0)]);
+    assert_eq!(cache.get(&query), None);
+    key.letter_spacing = Au(1);
+    assert_eq!(cache.get(&key), None);
+}
+
+#[test]
+fn growing_shape_preserves_other_styles_and_rewrites() {
+    let mut cache = LruCache::new(8);
+    let insert = |cache: &mut LruCache<_, _>, length: usize, spacing: i32, ch: &str| {
+        replace_growing_shape(
+            cache,
+            ShapeCacheEntry(ShapeKey {
+                text: Cow::Owned(ch.repeat(length)),
+                letter_spacing: Au(spacing),
+                word_spacing: Au(0),
+                script: Script::Han,
+                language: Atom::from("zh"),
+                language_override: None,
+                font_features: Cow::Borrowed(&[]),
+                flags: ShapingFlags::empty(),
+            }),
+            length,
+        );
+    };
+    for n in 40..300 {
+        insert(&mut cache, n, 0, "字");
+    }
+    assert_eq!(cache.len(), 1);
+    insert(&mut cache, 300, 1, "字");
+    insert(&mut cache, 301, 1, "词");
+    assert_eq!(cache.len(), 3);
 }

@@ -2,14 +2,40 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use icu_segmenter::LineSegmenter;
-use icu_segmenter::options::LineBreakOptions;
+use icu_segmenter::options::{LineBreakOptions, LineBreakWordOption};
 use servo_base::text::Utf8CodeUnits;
 
+// 基本汉字全部占三个 UTF-8 字节，普通分词时任意两个之间都可换行。
+// 只共享断点，行宽、基线、字距、塑形和断行选择仍随每次布局计算。
+static HAN_BREAKS: [Utf8CodeUnits; 4096] = {
+    let mut breaks = [Utf8CodeUnits(0); 4096];
+    let mut i = 0;
+    while i < breaks.len() {
+        breaks[i] = Utf8CodeUnits(3 * (i as u32 + 1));
+        i += 1;
+    }
+    breaks
+};
+
+fn han_breaks(text: &str, options: LineBreakOptions<'_>) -> Option<&'static [Utf8CodeUnits]> {
+    if (24..=HAN_BREAKS.len() * 3).contains(&text.len()) &&
+        text.len().is_multiple_of(3) &&
+        options.word_option.unwrap_or_default() == LineBreakWordOption::Normal &&
+        text.chars()
+            .all(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch))
+    {
+        Some(&HAN_BREAKS[..text.len() / 3])
+    } else {
+        None
+    }
+}
+
 pub(crate) struct LineBreaker {
-    linebreaks: Vec<Utf8CodeUnits>,
+    linebreaks: Cow<'static, [Utf8CodeUnits]>,
     current_linebreak_offset: usize,
     /// Whether or not the line breaker should include a break at this starting index.
     additional_break_at_start: Option<Utf8CodeUnits>,
@@ -17,6 +43,13 @@ pub(crate) struct LineBreaker {
 
 impl LineBreaker {
     pub(crate) fn new(string: &str, options: LineBreakOptions<'_>) -> Self {
+        if let Some(breaks) = han_breaks(string, options) {
+            return Self {
+                linebreaks: Cow::Borrowed(breaks),
+                current_linebreak_offset: 0,
+                additional_break_at_start: None,
+            };
+        }
         let line_segmenter = LineSegmenter::new_auto(options);
         Self {
             // From https://docs.rs/icu_segmenter/1.5.0/icu_segmenter/struct.LineSegmenter.html
@@ -35,6 +68,17 @@ impl LineBreaker {
         }
     }
 
+    // 预检不消费游标。高频追加失败时通用切片器仍读取完整的 ICU 断点。
+    pub(super) fn tail_breaks(&self, start: Utf8CodeUnits) -> Vec<Utf8CodeUnits> {
+        let points = &self.linebreaks[self.current_linebreak_offset..];
+        let first = points.partition_point(|p| *p <= start);
+        points[first..].iter().map(|p| *p - start).collect()
+    }
+
+    pub(super) fn uses_han_breaks(&self) -> bool {
+        matches!(self.linebreaks, Cow::Borrowed(_))
+    }
+
     pub(crate) fn advance_to_linebreaks_in_range(
         &mut self,
         text_range: Range<Utf8CodeUnits>,
@@ -49,6 +93,15 @@ impl LineBreaker {
         text_range: Range<Utf8CodeUnits>,
     ) -> Range<usize> {
         assert!(text_range.start <= text_range.end);
+
+        if let Cow::Borrowed(points) = &self.linebreaks {
+            // 找到不小于边界的第一个断点，保留末端哨兵，与通用扫描一致。
+            let index = |offset: u32| {
+                ((offset.saturating_sub(1) / 3) as usize)
+                    .clamp(self.current_linebreak_offset, points.len() - 1)
+            };
+            return index(text_range.start.0)..index(text_range.end.0);
+        }
 
         let mut linebreaks_range = self.current_linebreak_offset..self.linebreaks.len();
 
@@ -92,9 +145,60 @@ mod test {
     }
 
     #[test]
+    fn uniform_run_breaks_match_icu() {
+        use icu_segmenter::options::LineBreakStrictness;
+        let all: String = ('\u{4e00}'..='\u{9fff}').collect();
+        let zh = icu_locale_core::LanguageIdentifier::try_from_locale_bytes(b"zh").unwrap();
+        for strictness in [
+            LineBreakStrictness::Normal,
+            LineBreakStrictness::Loose,
+            LineBreakStrictness::Strict,
+            LineBreakStrictness::Anywhere,
+        ] {
+            let mut options = LineBreakOptions::default();
+            options.strictness = Some(strictness);
+            options.content_locale = Some(&zh);
+            for bytes in all.as_bytes().chunks(3000) {
+                let text = std::str::from_utf8(bytes).unwrap();
+                let mut fast = LineBreaker::new(text, options);
+                let mut reference = LineBreaker::new(text, options);
+                reference.linebreaks = Cow::Owned(
+                    LineSegmenter::new_auto(options)
+                        .segment_str(text)
+                        .skip(1)
+                        .map(|pos| Utf8CodeUnits(pos as u32))
+                        .collect(),
+                );
+                assert_eq!(fast.linebreaks, reference.linebreaks);
+                for i in (0..text.len() as u32).step_by(21) {
+                    let range = Utf8CodeUnits(i)..Utf8CodeUnits((i + 21).min(text.len() as u32));
+                    assert_eq!(
+                        fast.advance_to_linebreaks_in_range(range.clone()),
+                        reference.advance_to_linebreaks_in_range(range)
+                    );
+                }
+            }
+        }
+        for text in [
+            "中文普通正文包含标点。",
+            "中文普通正文加变体\u{fe0f}",
+            "正文\n换行",
+            "",
+        ] {
+            assert!(han_breaks(text, LineBreakOptions::default()).is_none());
+        }
+        let mut keep = LineBreakOptions::default();
+        keep.word_option = Some(LineBreakWordOption::KeepAll);
+        assert!(han_breaks("普通正文禁止换行测试", keep).is_none());
+    }
+
+    #[test]
     fn test_linebreaker_ranges() {
         let linebreaker = LineBreaker::new("abc def", LineBreakOptions::default());
-        assert_eq!(linebreaker.linebreaks, [Utf8CodeUnits(4), Utf8CodeUnits(7)]);
+        assert_eq!(
+            linebreaker.linebreaks.as_ref(),
+            [Utf8CodeUnits(4), Utf8CodeUnits(7)]
+        );
         assert_eq!(
             linebreaks_in_range_after_current_offset(&linebreaker, 0..5),
             0..1
@@ -107,7 +211,7 @@ mod test {
 
         let linebreaker = LineBreaker::new("abc d def", LineBreakOptions::default());
         assert_eq!(
-            linebreaker.linebreaks,
+            linebreaker.linebreaks.as_ref(),
             [Utf8CodeUnits(4), Utf8CodeUnits(6), Utf8CodeUnits(9)]
         );
         assert_eq!(
@@ -147,7 +251,7 @@ mod test {
     fn test_linebreaker_stateful_advance() {
         let mut linebreaker = LineBreaker::new("abc d def", LineBreakOptions::default());
         assert_eq!(
-            linebreaker.linebreaks,
+            linebreaker.linebreaks.as_ref(),
             [Utf8CodeUnits(4), Utf8CodeUnits(6), Utf8CodeUnits(9)]
         );
         assert!(

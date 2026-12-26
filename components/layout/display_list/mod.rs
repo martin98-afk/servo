@@ -77,6 +77,7 @@ use crate::style_ext::{BorderStyleColor, ComputedValuesExt};
 mod background;
 mod clip;
 mod conversions;
+mod glyph_commands;
 mod gradient;
 mod hit_test;
 mod paint_timing_handler;
@@ -1377,14 +1378,15 @@ impl Fragment {
         }
 
         let shaped_text_slice = fragment.shaped_text_slice.as_ref();
-        let largest_advance = shaped_text_slice
+        let (largest_advance, retained_glyphs) = shaped_text_slice
             .map(|shaped_text_slice| {
-                collect_glyphs(
+                glyph_commands::collect(
                     &mut builder.glyph_buffer,
                     shaped_text_slice,
                     text_run_baseline_origin,
                     orientation,
                     fragment.justification_adjustment,
+                    &parent_style,
                 )
             })
             .unwrap_or_default();
@@ -1454,7 +1456,7 @@ impl Fragment {
         builder.webrender_display_list_builder.push_text(
             &common,
             glyph_bounds,
-            &builder.glyph_buffer,
+            retained_glyphs.as_deref().unwrap_or(&builder.glyph_buffer),
             fragment.font_key,
             rgba(glyph_fill_color),
             None,

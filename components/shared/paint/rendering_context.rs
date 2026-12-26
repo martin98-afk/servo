@@ -319,6 +319,24 @@ impl SurfmanRenderingContext {
 pub struct SoftwareRenderingDevice(Rc<RefCell<Device>>);
 
 impl SoftwareRenderingDevice {
+    /// 复用设备创建独立的仅合成画布，不继承其他画布的纹理或显示列表。
+    pub fn create_retained_context(
+        &self,
+        size: PhysicalSize<u32>,
+    ) -> Result<SoftwareRenderingContext, Error> {
+        if size.width == 0 || size.height == 0 || size.width.max(size.height) > i32::MAX as u32 {
+            return Err(Error::Failed);
+        }
+        let info = SurfmanRenderingContext::with_attributes(
+            self.0.clone(),
+            None,
+            ContextAttributeFlags::ALPHA,
+        )?;
+        let mut context = SoftwareRenderingContext::with_rendering_info(size, info)?;
+        context.retained = true;
+        Ok(context)
+    }
+
     /// 每个视图独立创建 GL 上下文和表面，不共享纹理或绘制状态。
     pub fn create_context(
         &self,
@@ -342,6 +360,9 @@ pub struct SoftwareRenderingContext {
     surfman_rendering_info: SurfmanRenderingContext,
     swap_chain: SwapChain<Device>,
     retained: bool,
+    // 持久画布不交换后缓冲。同一尺寸代次内复用原生引用，不能跨越 resize。
+    #[cfg(target_os = "macos")]
+    retained_surface: RefCell<Option<surfman::cgl::surface::NativeSurface>>,
 }
 
 /// A native surface exported for a compositor in another process.
@@ -365,6 +386,10 @@ impl SoftwareRenderingContext {
         let info = &self.surfman_rendering_info;
         info.make_current()?;
         info.gleam_gl.finish();
+        if let Some(native) = self.retained_surface.borrow().as_ref() {
+            consume(native);
+            return Ok(());
+        }
         let device = info.device.borrow();
         let mut context = info.context.borrow_mut();
         let surface = device
@@ -378,6 +403,9 @@ impl SoftwareRenderingContext {
                 let _ = device.destroy_surface(&mut context, &mut surface);
                 err
             })?;
+        if self.retained {
+            self.retained_surface.replace(Some(native.clone()));
+        }
         consume(&native);
         Ok(())
     }
@@ -397,7 +425,10 @@ impl SoftwareRenderingContext {
         self.surfman_rendering_info.gleam_gl.finish();
         self.swap_chain
             .swap_buffers(device, context, PreserveBuffer::No)?;
-        let surface = self.swap_chain.take_pending_surface().ok_or(Error::Failed)?;
+        let surface = self
+            .swap_chain
+            .take_pending_surface()
+            .ok_or(Error::Failed)?;
         let native = device.native_surface(&surface);
         self.swap_chain.recycle_surface(surface);
         Ok(native)
@@ -419,7 +450,10 @@ impl SoftwareRenderingContext {
         self.surfman_rendering_info.gleam_gl.finish();
         self.swap_chain
             .swap_buffers(device, context, PreserveBuffer::No)?;
-        let surface = self.swap_chain.take_pending_surface().ok_or(Error::Failed)?;
+        let surface = self
+            .swap_chain
+            .take_pending_surface()
+            .ok_or(Error::Failed)?;
         let handle = device.shared_handle(&surface).ok_or(Error::Failed)?;
         self.swap_chain.recycle_surface(surface);
         Ok(SharedSurface::Dxgi { handle })
@@ -440,7 +474,10 @@ impl SoftwareRenderingContext {
         self.surfman_rendering_info.gleam_gl.finish();
         self.swap_chain
             .swap_buffers(device, context, PreserveBuffer::No)?;
-        let surface = self.swap_chain.take_pending_surface().ok_or(Error::Failed)?;
+        let surface = self
+            .swap_chain
+            .take_pending_surface()
+            .ok_or(Error::Failed)?;
         let image = device.egl_image_id(&surface).ok_or(Error::Failed)?;
         self.swap_chain.recycle_surface(surface);
         Ok(SharedSurface::EglImage { image })
@@ -528,6 +565,8 @@ impl SoftwareRenderingContext {
             surfman_rendering_info,
             swap_chain,
             retained: false,
+            #[cfg(target_os = "macos")]
+            retained_surface: RefCell::default(),
         })
     }
 }
@@ -574,6 +613,8 @@ impl RenderingContext for SoftwareRenderingContext {
         let device = &mut self.surfman_rendering_info.device.borrow_mut();
         let context = &mut self.surfman_rendering_info.context.borrow_mut();
         let dimensions = Size2D::new(size.width as i32, size.height as i32);
+        #[cfg(target_os = "macos")]
+        self.retained_surface.take();
         match self.swap_chain.resize(device, context, dimensions) {
             Ok(()) => self.size.set(size),
             Err(error) => warn!("调整交换链尺寸失败 {error:?}"),
@@ -1261,6 +1302,36 @@ mod test {
         let image = second.read_to_image(rect).expect("读取第二个视图的画面");
         assert!(image.pixels().all(|p| *p == Rgba([255, 0, 0, 255])));
         drop(second);
+        assert!(
+            device
+                .create_retained_context(PhysicalSize::new(8, 0))
+                .is_err()
+        );
+        let retained = device.create_retained_context(PhysicalSize::new(8, 8))?;
+        assert!(retained.retains_back_buffer());
+        assert!(std::rc::Rc::ptr_eq(
+            &device.0,
+            &retained.rendering_device().0
+        ));
+        #[cfg(target_os = "macos")]
+        {
+            let surface = |size| {
+                retained.prepare_for_rendering();
+                let mut address = None;
+                retained.with_current_iosurface(|native| {
+                    assert_eq!(native.0.width(), size);
+                    address = Some(native.clone());
+                })?;
+                Ok::<_, Error>(address.unwrap())
+            };
+            retained.make_current()?;
+            let old = surface(8)?;
+            assert!(std::ptr::eq(&*old.0, &*surface(8)?.0));
+            retained.resize(PhysicalSize::new(12, 8));
+            assert!(retained.retained_surface.borrow().is_none());
+            assert!(!std::ptr::eq(&*old.0, &*surface(12)?.0));
+        }
+        drop(retained);
         device.create_context(PhysicalSize::new(1, 1))?;
         Ok(())
     }

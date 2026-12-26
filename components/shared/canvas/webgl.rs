@@ -31,6 +31,8 @@ use webxr_api::{
     LayerInit as WebXRLayerInit, SubImages as WebXRSubImages,
 };
 
+mod batch;
+
 /// Helper function that creates a WebGL channel (WebGLSender, WebGLReceiver) to be used in WebGLCommands.
 pub fn webgl_channel<T>() -> Option<(GenericSender<T>, GenericReceiver<T>)>
 where
@@ -44,9 +46,14 @@ where
 pub struct WebGLChan(pub GenericSender<WebGLMsg>);
 
 impl WebGLChan {
+    /// 将单个动画回调产生的连续小绘制命令按上下文分批。
+    pub fn animation_frame(f: impl FnOnce()) {
+        batch::animation_frame(f);
+    }
+
     #[inline]
     pub fn send(&self, msg: WebGLMsg) -> WebGLSendResult {
-        self.0.send(msg)
+        batch::send(&self.0, msg)
     }
 }
 
@@ -132,6 +139,8 @@ pub enum WebGLMsg {
     RemoveContext(WebGLContextId),
     /// Runs a WebGLCommand in a specific WebGLContext.
     WebGLCommand(WebGLContextId, WebGLCommand, WebGLCommandBacktrace),
+    /// 同一上下文的连续命令，顺序和单条发送一致。
+    CommandBatch(WebGLContextId, Vec<(WebGLCommand, WebGLCommandBacktrace)>),
     /// Runs a WebXRCommand (WebXR layers need to be created in the WebGL
     /// thread, as they may have thread affinity).
     WebXRCommand(WebXRCommand),

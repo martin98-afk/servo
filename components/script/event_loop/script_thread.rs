@@ -2018,6 +2018,18 @@ impl ScriptThread {
             ) => {
                 self.handle_evaluate_javascript(cx, webview_id, pipeline_id, evaluation_id, script);
             },
+            ScriptThreadMessage::RunJavaScriptBatch(pipeline_id, scripts) => {
+                let window = self.documents.borrow().find_window(pipeline_id);
+                if let Some(window) = window {
+                    let global = window.as_global_scope();
+                    let mut realm = enter_auto_realm(cx, global);
+                    let cx = &mut realm.current_realm();
+                    for script in scripts {
+                        // 各段分别编译。某一段失败仍应执行后续清理或正文提交。
+                        let _ = global.evaluate_js_on_global(cx, script.into(), "", None, None);
+                    }
+                }
+            },
             ScriptThreadMessage::SendImageKeysBatch(pipeline_id, image_keys) => {
                 if let Some(window) = self.documents.borrow().find_window(pipeline_id) {
                     window
@@ -2848,7 +2860,7 @@ impl ScriptThread {
         })
     }
 
-    /// Handle changes to the theme, triggering reflow if the theme actually changed.
+    /// 同步视图主题、焦点和可见性，只在对应状态改变时通知文档。
     fn handle_update_webview_state(&self, cx: &mut JSContext, new_state: WebViewState) {
         let Some(webview_state) = self
             .webview_states
@@ -2869,7 +2881,9 @@ impl ScriptThread {
         let system_focus_changed =
             webview_state.has_system_focus.replace(new_has_system_focus) != new_has_system_focus;
 
-        if !theme_changed && !system_focus_changed {
+        let hidden = new_state.hidden.get();
+        let visibility_changed = webview_state.hidden.replace(hidden) != hidden;
+        if !theme_changed && !system_focus_changed && !visibility_changed {
             return;
         }
 
@@ -2892,6 +2906,9 @@ impl ScriptThread {
             }
             if system_focus_changed {
                 document.gained_or_lost_system_focus(cx, new_has_system_focus);
+            }
+            if visibility_changed && document.is_fully_active() {
+                document.sync_webview_visibility(cx);
             }
         }
     }

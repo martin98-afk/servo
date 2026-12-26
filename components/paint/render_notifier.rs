@@ -29,7 +29,13 @@ impl webrender_api::RenderNotifier for RenderNotifier {
         ))
     }
 
-    fn wake_up(&self, _composite_needed: bool) {}
+    fn wake_up(&self, composite_needed: bool) {
+        // 回收纹理时后端只发送资源更新。不能伪造一帧，否则会提前扣减在途帧计数。
+        if !composite_needed {
+            self.paint_proxy
+                .send(PaintMessage::WebRenderResourcesReady(self.painter_id));
+        }
+    }
 
     fn new_frame_ready(
         &self,

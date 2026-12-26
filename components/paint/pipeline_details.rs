@@ -44,6 +44,8 @@ pub(crate) struct PipelineDetails {
     /// The `Paint`-side [ScrollTree]. This is used to allow finding and scrolling
     /// nodes in `Paint` before forwarding new offsets to WebRender.
     pub scroll_tree: ScrollTree,
+    // 仅索引可以变化的节点。读取时取实时偏移，不能复用上次提交的值。
+    pub scroll_nodes: smallvec::SmallVec<[usize; 2]>,
 
     /// The paint metric status of the first paint.
     pub first_paint_metric: PaintMetricState,
@@ -100,6 +102,7 @@ impl PipelineDetails {
             animation_callbacks_running: false,
             throttled: false,
             scroll_tree: ScrollTree::default(),
+            scroll_nodes: Default::default(),
             first_paint_metric: PaintMetricState::Waiting,
             first_contentful_paint_metric: PaintMetricState::Waiting,
             lcp_candidates: VecDeque::new(),
@@ -112,12 +115,17 @@ impl PipelineDetails {
 
     pub(crate) fn install_new_scroll_tree_and_iframes(
         &mut self,
-        new_scroll_tree: ScrollTree,
+        mut new_scroll_tree: ScrollTree,
         iframes: FxHashMap<WebRenderPipelineId, (ScrollTreeNodeId, LayoutRect)>,
     ) {
-        let old_scroll_offsets = self.scroll_tree.scroll_offsets();
+        new_scroll_tree.inherit_scroll_offsets(&self.scroll_tree);
+        self.scroll_nodes = new_scroll_tree
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, node)| node.external_id().map(|_| i))
+            .collect();
         self.scroll_tree = new_scroll_tree;
-        self.scroll_tree.set_all_scroll_offsets(&old_scroll_offsets);
         self.iframes = iframes;
     }
 }

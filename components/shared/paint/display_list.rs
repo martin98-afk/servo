@@ -636,6 +636,36 @@ impl ScrollTree {
         result
     }
 
+    /// 换树时继承同一外部节点的偏移。小树直接查找，大树只建来源索引。
+    /// 新树仍按自己的范围和滚动权限钳制，不产生无人消费的结果表。
+    pub fn inherit_scroll_offsets(&mut self, previous: &Self) {
+        if previous.nodes.is_empty() {
+            return;
+        }
+        let offsets = (previous.nodes.len() > 8).then(|| previous.scroll_offsets());
+        let mut changed = false;
+        for node in &mut self.nodes {
+            let SpatialTreeNodeInfo::Scroll(info) = &mut node.info else {
+                continue;
+            };
+            let old = match &offsets {
+                Some(index) => index.get(&info.external_id).copied(),
+                // 与收集成映射时相同，重复标识取最后一项。
+                None => previous.nodes.iter().rev().find_map(|prior| {
+                    (prior.external_id() == Some(info.external_id))
+                        .then(|| prior.offset())
+                        .flatten()
+                }),
+            };
+            if let Some(offset) = old {
+                changed |= info.scroll_to_offset(offset, ScrollType::Script).is_some();
+            }
+        }
+        if changed {
+            self.invalidate_cached_transforms();
+        }
+    }
+
     /// Set the offsets of all scrolling nodes in this tree to 0.
     pub fn reset_all_scroll_offsets(&mut self) {
         for node in self.nodes.iter_mut() {

@@ -1018,6 +1018,51 @@ fn decode_svg(cache: &Arc<dyn ImageCache>, url: &ServoUrl, bytes: &[u8]) -> Pend
 }
 
 #[test]
+fn svg_eviction_resolves_pending_and_late_listeners() {
+    let (cache, keys) = create_test_image_cache();
+    let url = ServoUrl::parse("https://example.org/replaced.svg").unwrap();
+    let id = decode_svg(&cache, &url, &svg_image_bytes());
+    let svg = Uuid::nil();
+    let (tx, rx) = unbounded();
+    let listen = |size| {
+        let tx = tx.clone();
+        cache.add_rasterization_complete_listener(
+            TEST_PIPELINE_ID,
+            id,
+            size,
+            Box::new(move |message| {
+                let ImageCacheResponseMessage::VectorImageRasterizationComplete(done) = message
+                else {
+                    panic!("收到意外的图片回调")
+                };
+                assert_eq!(done.image_id, id);
+                assert_eq!(done.pipeline_id, TEST_PIPELINE_ID);
+                tx.send(done.requested_size).unwrap();
+            }),
+        );
+    };
+    // 暂缓分配纹理键，确保两个尺寸都在等待中。
+    let a = webrender_api::units::DeviceIntSize::new(32, 24);
+    let b = webrender_api::units::DeviceIntSize::new(64, 48);
+    for size in [a, b] {
+        assert!(matches!(
+            cache.rasterize_vector_image(id, size, Some(svg)),
+            RasterizationResult::PendingRasterization
+        ));
+        listen(size);
+    }
+    cache.evict_rasterized_image(&svg);
+    let sizes = rx.try_iter().collect::<Vec<_>>();
+    assert_eq!(sizes.len(), 2);
+    assert!(sizes.contains(&a) && sizes.contains(&b));
+    assert_eq!(cache.number_of_rasterize_tasks(), 0);
+    listen(a);
+    assert_eq!(rx.try_recv().unwrap(), a);
+    handle_pending_key_requests(&cache, &keys);
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
 fn test_evict_svg_before_rasterization() {
     let (cache, _keys) = create_test_image_cache();
     let url = ServoUrl::parse("https://example.org/unused.svg").unwrap();

@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::{Cell, LazyCell};
+use std::cell::Cell;
 use std::collections::hash_map::Entry;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -19,7 +19,7 @@ use image::RgbaImage;
 use log::{debug, error, info, warn};
 use media::WindowGLContext;
 use paint_api::display_list::{
-    PaintDisplayListInfo, PaintTimingInfo, PaintTimingReport, ScrollTree, ScrollType,
+    PaintDisplayListInfo, PaintTimingInfo, PaintTimingReport, ScrollType,
 };
 use paint_api::rendering_context::RenderingContext;
 use paint_api::viewport_description::ViewportDescription;
@@ -59,8 +59,9 @@ use webrender_api::{
 use wr_malloc_size_of::MallocSizeOfOps;
 
 use crate::paint::{RepaintReason, WebRenderDebugOption};
-use crate::refresh_driver::{AnimationRefreshDriverObserver, BaseRefreshDriver};
+use crate::refresh_driver::{AnimationRefreshDriverObserver, BaseRefreshDriver, PaintTimers};
 use crate::render_notifier::RenderNotifier;
+use crate::retained::{Layer, Retained};
 use crate::screenshot::ScreenshotTaker;
 use crate::web_content_animation::WebContentAnimator;
 #[cfg(feature = "webgl")]
@@ -69,6 +70,77 @@ use crate::webview_renderer::{
     PinchZoomResult, ScrollResult, UnknownWebView, ViewportMode, WebViewRenderer,
 };
 use crate::{Paint, SharedViewportError};
+
+// 活跃页退到一个很小的分区时，不能等整块画布停放才能回收空闲瓦片。
+// 以一次扩张到收缩为周期。只对多页同步显隐的事务启用，避免流式逐行调整反复清缓存。
+#[derive(Default)]
+struct CanvasOccupancy {
+    peak_area: u64,
+    peak_members: usize,
+}
+
+impl CanvasOccupancy {
+    fn update(&mut self, area: u64, members: usize) -> bool {
+        let collapsed = self.peak_members >= 4 &&
+            members == 1 &&
+            self.peak_area >= 1024 * 1024 &&
+            area <= self.peak_area / 8;
+        // 多批首帧合成后仍保留一屏可见页。成员数和面积同时回落才归还旧图块，
+        // 避免单页流式逐行变高、普通滚动互换同一批槽位反复淘汰纹理。
+        let drained = members > 0 &&
+            self.peak_members >= 8 &&
+            members <= self.peak_members / 3 &&
+            self.peak_area >= 2 * 1024 * 1024 &&
+            area <= self.peak_area / 2;
+        if collapsed || drained || should_trim_canvas(self.peak_area, area) {
+            self.peak_area = area;
+            self.peak_members = members;
+            return true;
+        }
+        self.peak_area = self.peak_area.max(area);
+        self.peak_members = self.peak_members.max(members);
+        false
+    }
+}
+
+#[test]
+fn retained_pressure_follows_occupancy_cycles() {
+    let mut usage = CanvasOccupancy::default();
+    assert!(!usage.update(2_000_000, 4));
+    assert!(!usage.update(800_000, 2));
+    assert!(usage.update(80_000, 1));
+    assert!(!usage.update(80_000, 1));
+    assert!(!usage.update(1_600_000, 1));
+    assert!(!usage.update(60_000, 1));
+    assert!(!usage.update(2_000_000, 4));
+    assert!(!usage.update(700_000, 1));
+    assert!(usage.update(120_000, 1));
+}
+
+#[test]
+fn retained_pressure_requires_both_area_and_slot_release() {
+    let mut usage = CanvasOccupancy::default();
+    assert!(!usage.update(5_000_000, 24));
+    assert!(!usage.update(4_000_000, 4));
+    assert!(!usage.update(2_000_000, 12));
+    assert!(usage.update(2_000_000, 4));
+    assert!(!usage.update(2_000_000, 4));
+    assert!(!usage.update(1_000_000, 3));
+    assert!(!usage.update(6_000_000, 1));
+    assert!(!usage.update(2_000_000, 1));
+}
+
+fn should_trim_canvas(peak: u64, area: u64) -> bool {
+    peak >= 8 * 1024 * 1024 && area <= peak / 3
+}
+
+#[test]
+fn retained_surface_trim_requires_large_contraction() {
+    assert!(!should_trim_canvas(1024 * 1024, 1));
+    assert!(!should_trim_canvas(12_000_000, 6_000_000));
+    assert!(should_trim_canvas(12_000_000, 4_000_000));
+    assert!(!should_trim_canvas(4_000_000, 4_000_000));
+}
 
 /// A [`Painter`] is responsible for all of the painting to a particular [`RenderingContext`].
 /// This holds all of the WebRender specific data structures and state necessary for painting
@@ -84,8 +156,18 @@ pub(crate) struct Painter {
     pub(crate) partitioned: bool,
     /// 新分配或重新排布画布后，第一帧不能沿用旧像素。
     invalidate_canvas: bool,
+    /// 上次归还离屏资源后，物理画布曾经覆盖的最大像素数。
+    occupancy: CanvasOccupancy,
+    // 半停放画布仍有可见页。只在一次缩容之后接收一次资源清理回执。
+    drain_on_release: bool,
+    pub(crate) retained: Retained,
+    shared_bytes: Rc<crate::resources::Resources>,
     /// WebRender 脏区只针对上一帧，积压多帧时必须完整合成。
     unpainted_frames: Cell<usize>,
+    // 普通脚本更新在同一物理画布至多排一个后续帧，不覆盖图像同步事务。
+    script_frame_queued: bool,
+    paced: bool,
+    pub(crate) pacing_stats: [u64; 3],
     /// The [`RenderingContext`] instance that webrender targets, which is the viewport.
     pub(crate) rendering_context: Rc<dyn RenderingContext>,
 
@@ -102,7 +184,7 @@ pub(crate) struct Painter {
     pub(crate) pending_frames: Cell<usize>,
 
     /// The [`BaseRefreshDriver`] which manages the painting of `WebView`s during animations.
-    refresh_driver: Rc<BaseRefreshDriver>,
+    pub(crate) refresh_driver: Rc<BaseRefreshDriver>,
 
     /// A [`RefreshDriverObserver`] for WebView content animations.
     animation_refresh_driver_observer: Rc<AnimationRefreshDriverObserver>,
@@ -208,11 +290,11 @@ impl Painter {
         WindowGLContext::initialize_image_handler(&mut external_image_handlers);
 
         let embedder_to_constellation_sender = paint.embedder_to_constellation_sender.clone();
-        let timer_refresh_driver = LazyCell::default();
+        let timers = shared_pool(&paint.timers, PaintTimers::default);
         let refresh_driver = Rc::new(BaseRefreshDriver::new(
             paint.event_loop_waker.clone_box(),
             rendering_context.refresh_driver(),
-            &timer_refresh_driver,
+            timers.clone(),
         ));
         let animation_refresh_driver_observer = Rc::new(AnimationRefreshDriverObserver::new(
             embedder_to_constellation_sender.clone(),
@@ -325,7 +407,14 @@ impl Painter {
         let painter = Painter {
             partitioned: false,
             invalidate_canvas: true,
+            occupancy: CanvasOccupancy::default(),
+            drain_on_release: false,
+            retained: Retained::default(),
+            shared_bytes: paint.shared_bytes.clone(),
             unpainted_frames: Cell::new(0),
+            script_frame_queued: false,
+            paced: false,
+            pacing_stats: [0; 3],
             painter_id,
             embedder_to_constellation_sender,
             webview_renderers: Default::default(),
@@ -344,7 +433,7 @@ impl Painter {
             animation_image_cache: FxHashMap::default(),
             web_content_animator: WebContentAnimator::new(
                 paint.event_loop_waker.clone_box(),
-                (*timer_refresh_driver).clone(),
+                timers,
             ),
             property_binding_key_counter: Default::default(),
         };
@@ -413,7 +502,24 @@ impl Painter {
     /// to WebRender and is not ready yet or because the [`FrameDelayer`] is delaying a frame
     /// waiting for asynchronous (canvas) image updates to complete.
     pub(crate) fn has_pending_frames(&self) -> bool {
-        self.pending_frames.get() != 0 || self.frame_delayer.pending_frame
+        self.pending_frames.get() != 0 ||
+            self.frame_delayer.pending_frame ||
+            self.script_frame_queued
+    }
+
+    pub(crate) fn geometry_pending(&self) -> bool {
+        (self.pending_frames.get() != 0 || self.frame_delayer.pending_frame) &&
+            !self
+                .retained
+                .geometry
+                .as_ref()
+                .is_some_and(|f| f.published())
+    }
+
+    fn fence_geometry(&mut self, transaction: &mut Transaction) {
+        let fence = crate::retained::GeometryFence::default();
+        transaction.notify(fence.request());
+        self.retained.geometry = Some(fence);
     }
 
     pub(crate) fn set_needs_repaint(&self, reason: RepaintReason) {
@@ -422,13 +528,19 @@ impl Painter {
         self.needs_repaint.set(needs_repaint);
     }
 
+    // 分区画布在宿主事件循环推进动画。即使某次回调没有追加字符，
+    // 下一次时钟也不依赖先生成一张新图。自定义刷新驱动仍由嵌入端控制。
+    fn independent_animation_clock(&self) -> bool {
+        self.partitioned && self.refresh_driver.uses_timer()
+    }
+
     pub(crate) fn needs_repaint(&self) -> bool {
         let repaint_reason = self.needs_repaint.get();
         if repaint_reason.is_empty() {
             return false;
         }
 
-        !self.refresh_driver.wait_to_paint()
+        self.independent_animation_clock() || !self.refresh_driver.wait_to_paint()
     }
 
     /// Returns true if any animation callbacks (ie `requestAnimationFrame`) are waiting for a response.
@@ -460,7 +572,8 @@ impl Painter {
     #[servo_tracing::instrument(skip_all)]
     pub(crate) fn render(&mut self, time_profiler_channel: &ProfilerChan) -> Option<DeviceIntRect> {
         let refresh_driver = self.refresh_driver.clone();
-        let notified_refresh_driver_observers = refresh_driver.notify_will_paint(self);
+        let notified_refresh_driver_observers =
+            self.independent_animation_clock() || refresh_driver.notify_will_paint(self);
 
         if let Err(error) = self.rendering_context.make_current() {
             error!("Failed to make the rendering context current: {error:?}");
@@ -471,7 +584,8 @@ impl Painter {
         let retained = self.rendering_context.retains_back_buffer();
         let full = !retained || self.invalidate_canvas || self.unpainted_frames.get() > 1;
         // 布局提交和渲染异步进行，未抵达的新显示列表不能复用旧帧。
-        let keep_invalid = self.invalidate_canvas && self.has_pending_frames();
+        let keep_invalid = self.invalidate_canvas &&
+            (self.pending_frames.get() != 0 || self.frame_delayer.pending_frame);
         let size = self.rendering_context.size2d().to_i32();
         let mut damage = None;
 
@@ -520,6 +634,9 @@ impl Painter {
 
         self.screenshot_taker.maybe_take_screenshots(self);
         self.send_pending_paint_metrics_messages_after_composite();
+        if self.script_frame_queued && self.pending_frames.get() == 0 {
+            self.submit_script_frame();
+        }
         damage
     }
 
@@ -745,40 +862,60 @@ impl Painter {
     /// Set the root pipeline for our WebRender scene to a display list that consists of an iframe
     /// for each visible top-level browsing context, applying a transformation on the root for
     /// pinch zoom, page zoom, and HiDPI scaling.
-    fn send_root_pipeline_display_list_in_transaction(&self, transaction: &mut Transaction) {
-        // Every display list needs a pipeline, but we'd like to choose one that is unlikely
-        // to conflict with our content pipelines, which start at (1, 1). (0, 0) is WebRender's
-        // dummy pipeline, so we choose (0, 1).
+    fn send_root_pipeline_display_list_in_transaction(&mut self, transaction: &mut Transaction) {
         let root_pipeline = WebRenderPipelineId(0, 1);
-        transaction.set_root_pipeline(root_pipeline);
+        let size = LayoutSize::from_untyped(self.rendering_context.size2d().to_f32().to_untyped());
+        let layers: Vec<_> = self
+            .webview_renderers
+            .values()
+            .filter(|v| !v.hidden())
+            .filter_map(|v| {
+                Some(Layer {
+                    pipeline: v.root_pipeline_id?.into(),
+                    region: LayoutRect::from_untyped(&v.rect.to_untyped()),
+                    scale: v
+                        .device_pixels_per_page_pixel_not_including_pinch_zoom()
+                        .get(),
+                    extent: v.band_extent,
+                    binding: v.pinch_zoom_property_binding_key(),
+                    // 分区的位移由同一事务中的动态绑定提供，不能把每个滚动位置都作为新场景缓存。
+                    transform: if self.partitioned {
+                        LayoutTransform::identity()
+                    } else {
+                        v.pinch_zoom_transform()
+                    },
+                })
+            })
+            .collect();
 
+        let list = if self.partitioned {
+            self.retained.compose(size, layers, |layers| {
+                Self::compose_root(size, layers, true)
+            })
+        } else {
+            self.retained.reset();
+            Some(Self::compose_root(size, &layers, false))
+        };
+        if let Some(list) = list {
+            transaction.set_root_pipeline(root_pipeline);
+            transaction.set_display_list(WebRenderEpoch(0), (root_pipeline, list));
+        }
+        self.update_transaction_with_all_scroll_offsets(transaction);
+        self.add_dynamic_properties_to_transaction(transaction);
+    }
+
+    fn compose_root(size: LayoutSize, layers: &[Layer], partitioned: bool) -> BuiltDisplayList {
+        let root_pipeline = WebRenderPipelineId(0, 1);
         let mut builder = webrender_api::DisplayListBuilder::new(root_pipeline);
         builder.begin();
-
         let root_reference_frame = SpatialId::root_reference_frame(root_pipeline);
-
-        let viewport_size = self.rendering_context.size2d().to_f32().to_untyped();
-        let viewport_rect = LayoutRect::from_origin_and_size(
-            LayoutPoint::zero(),
-            LayoutSize::from_untyped(viewport_size),
-        );
-
+        let viewport_rect = LayoutRect::from_size(size);
         let root_clip_id = builder.define_clip_rect(root_reference_frame, viewport_rect);
         let clip_chain_id = builder.define_clip_chain(None, [root_clip_id]);
-        for webview_renderer in self.webview_renderers.values() {
-            if webview_renderer.hidden() {
-                continue;
-            }
-            let Some(pipeline_id) = webview_renderer.root_pipeline_id else {
-                continue;
-            };
-
-            let hidpi_scale = webview_renderer
-                .device_pixels_per_page_pixel_not_including_pinch_zoom()
-                .get();
-            // 先在画布坐标裁剪和定位，再应用页面自身的缩放，避免缩放移动分区边界。
-            let region = LayoutRect::from_untyped(&webview_renderer.rect.to_untyped());
-            let clip_chain_id = if self.partitioned {
+        for layer in layers {
+            let region = layer.region;
+            let hidpi_scale = layer.scale;
+            let clip_chain_id = if partitioned {
                 let clip = builder.define_clip_rect(root_reference_frame, region);
                 builder.define_clip_chain(Some(clip_chain_id), [clip])
             } else {
@@ -796,10 +933,7 @@ impl Painter {
                 },
             );
 
-            let property_binding = PropertyBinding::Binding(
-                webview_renderer.pinch_zoom_property_binding_key(),
-                webview_renderer.pinch_zoom_transform(),
-            );
+            let property_binding = PropertyBinding::Binding(layer.binding, layer.transform);
             let webview_reference_frame = builder.push_reference_frame(
                 LayoutPoint::zero(),
                 hidpi_scale_reference_frame,
@@ -812,7 +946,10 @@ impl Painter {
                 },
             );
 
-            let scaled_webview_rect = LayoutRect::from_size(region.size() / hidpi_scale);
+            // 裁剪仍使用分区矩形，扩展的只是内层 iframe 的逻辑绘制范围。
+            let mut plane = region.size();
+            plane.height = plane.height.max(layer.extent as f32);
+            let scaled_webview_rect = LayoutRect::from_size(plane / hidpi_scale);
             builder.push_iframe(
                 scaled_webview_rect,
                 scaled_webview_rect,
@@ -820,19 +957,12 @@ impl Painter {
                     spatial_id: webview_reference_frame,
                     clip_chain_id,
                 },
-                pipeline_id.into(),
+                layer.pipeline,
                 true,
             );
         }
 
-        let built_display_list = builder.end();
-
-        // NB: We are always passing 0 as the epoch here, but this doesn't seem to
-        // be an issue. WebRender will still update the scene and generate a new
-        // frame even though the epoch hasn't changed.
-        transaction.set_display_list(WebRenderEpoch(0), built_display_list);
-        self.update_transaction_with_all_scroll_offsets(transaction);
-        self.add_dynamic_properties_to_transaction(transaction);
+        builder.end().1
     }
 
     /// Set the root pipeline for our WebRender scene to a display list that consists of an iframe
@@ -856,10 +986,42 @@ impl Painter {
     /// and not the entire scene?
     fn update_transaction_with_all_scroll_offsets(&self, transaction: &mut Transaction) {
         for webview_renderer in self.webview_renderers.values() {
+            // 停放分区不在根场景中。恢复会先接回管线，再发送其全部偏移。
+            if self.partitioned && webview_renderer.hidden() {
+                continue;
+            }
             for details in webview_renderer.pipelines.values() {
-                append_scroll_offsets_for_scroll_tree(&details.scroll_tree, transaction);
+                append_scroll_offsets_for_scroll_tree(details, transaction, false);
             }
         }
+    }
+
+    pub(crate) fn set_shared_band(&mut self, id: WebViewId, offset: u32, extent: u32) -> bool {
+        if !self.partitioned || extent > (1 << 24) || (offset != 0 && offset >= extent) {
+            return false;
+        }
+        let Some(view) = self.webview_renderers.get_mut(&id) else {
+            return false;
+        };
+        let resized = view.band_extent != extent;
+        if !resized && view.band_offset == offset {
+            return true;
+        }
+        view.band_offset = offset;
+        view.band_extent = extent;
+        if !view.hidden() {
+            let mut transaction = Transaction::new();
+            if resized {
+                self.invalidate_canvas = true;
+                self.send_root_pipeline_display_list_in_transaction(&mut transaction);
+            } else {
+                self.add_dynamic_properties_to_transaction(&mut transaction);
+            }
+            self.fence_geometry(&mut transaction);
+            self.generate_frame(&mut transaction, RenderReasons::SCENE);
+            self.send_transaction(transaction);
+        }
+        true
     }
 
     fn maybe_send_scroll_and_dynamic_property_updates_transaction(
@@ -960,7 +1122,10 @@ impl Painter {
         };
 
         webview_renderer.set_frame_tree(frame_tree);
-        self.send_root_pipeline_display_list();
+        // 等待分区的文档仅更新自己的树。显示时由分区事务一次接入根场景。
+        if !self.partitioned || !webview_renderer.hidden() {
+            self.send_root_pipeline_display_list();
+        }
     }
 
     pub(crate) fn set_throttled(
@@ -1004,6 +1169,7 @@ impl Painter {
         // WebRender as well. Without this, `Scene.pipelines` accumulates one
         // entry per navigation for the lifetime of the process.
         if fully_exited {
+            self.retained.forget(pipeline_id.into());
             let mut transaction = Transaction::new();
             transaction.remove_pipeline(pipeline_id.into());
             self.send_transaction(transaction);
@@ -1019,14 +1185,19 @@ impl Painter {
             return warn!("Could not find WebView for incoming display list");
         };
 
+        self.retained.forget(pipeline_id);
         let starting_epoch = Epoch(0);
         let details = webview_renderer.ensure_pipeline_details(pipeline_id.into());
         details.display_list_epoch = Some(starting_epoch);
 
         let mut txn = Transaction::new();
         txn.set_display_list(starting_epoch.into(), (pipeline_id, Default::default()));
-
-        self.generate_frame(&mut txn, RenderReasons::SCENE);
+        if !self.partitioned || !webview_renderer.hidden() {
+            self.generate_frame(&mut txn, RenderReasons::SCENE);
+        } else {
+            // 空管线也可能使 WebRender 重建空间树，保留其余页面的滚动位置。
+            self.update_transaction_with_all_scroll_offsets(&mut txn);
+        }
         self.send_transaction(txn);
     }
 
@@ -1121,13 +1292,10 @@ impl Painter {
         let items_data = display_list_data.items_data;
         let spatial_tree = display_list_data.spatial_tree;
 
-        let built_display_list = BuiltDisplayList::from_data(
-            DisplayListPayload {
-                items_data,
-                spatial_tree,
-            },
-            display_list_descriptor,
-        );
+        let data = DisplayListPayload {
+            items_data,
+            spatial_tree,
+        };
         let _span = profile_traits::trace_span!("PaintMessage::SendDisplayList").entered();
         let Some(webview_renderer) = self.webview_renderers.get_mut(&webview_id) else {
             return warn!("Could not find WebView for incoming display list");
@@ -1186,22 +1354,76 @@ impl Painter {
 
         let mut transaction = Transaction::new();
         let is_root_pipeline = Some(pipeline_id.into()) == webview_renderer.root_pipeline_id;
-        if is_root_pipeline && old_scale != webview_renderer.device_pixels_per_page_pixel() {
+        let root_changed =
+            is_root_pipeline && old_scale != webview_renderer.device_pixels_per_page_pixel();
+        let hidden = self.partitioned && webview_renderer.hidden();
+        if root_changed && !hidden {
             self.send_root_pipeline_display_list_in_transaction(&mut transaction);
         }
 
-        transaction.set_display_list(epoch, (pipeline_id, built_display_list));
+        let list = BuiltDisplayList::from_data(data, display_list_descriptor);
+        let nodes = (list.total_clip_nodes(), list.total_spatial_nodes());
+        let (data, descriptor) = list.into_data();
+        if hidden {
+            self.retained.forget(pipeline_id);
+        }
+        let epoch_only =
+            self.partitioned && !hidden && self.retained.unchanged(pipeline_id, &data, nodes);
+        if epoch_only {
+            transaction.update_epoch(pipeline_id, epoch);
+        } else {
+            let list = BuiltDisplayList::from_data(data, descriptor);
+            transaction.set_display_list(epoch, (pipeline_id, list));
+        }
         // Do not limit this to the scroll offsets of the pipeline being updated: WebRender's
         // scene rebuilding resets scroll offsets for the entire spatial tree on every
         // `set_display_list` and Servo does not enable the sampler, so the previous scene's
         // offsets are not preserved. Sending only the updated pipeline's offsets would reset
         // every other pipeline's scroll position (same webview iframes, other webviews) to
         // zero until the next scroll, so all offsets are resent on every transaction.
-        self.update_transaction_with_all_scroll_offsets(&mut transaction);
+        // 根列表重建路径已附带所有偏移。仅推进 epoch 不重建空间树。
+        if epoch_only && !root_changed {
+            // 布局树可独立调整滚动范围，命令相同时也要同步本页，包括回到零点。
+            if let Some(view) = self.webview_renderers.get(&webview_id) {
+                for details in view.pipelines.values() {
+                    append_scroll_offsets_for_scroll_tree(details, &mut transaction, true);
+                }
+            }
+        } else if !root_changed || hidden {
+            self.update_transaction_with_all_scroll_offsets(&mut transaction);
+        }
         self.send_transaction(transaction);
     }
 
+    pub(crate) fn set_shared_frame_pacing(&mut self, paced: bool) {
+        self.paced = paced &&
+            self.independent_animation_clock() &&
+            self.rendering_context.retains_back_buffer();
+        if !self.paced && self.script_frame_queued {
+            self.submit_script_frame();
+        }
+    }
+
     pub(crate) fn generate_frame_for_script(&mut self) {
+        if self.paced &&
+            (self.pending_frames.get() != 0 ||
+                self.needs_repaint
+                    .get()
+                    .contains(RepaintReason::NewWebRenderFrame)) &&
+            self.frame_delayer.waiting_pipelines.is_empty() &&
+            !self.frame_delayer.pending_frame
+        {
+            // 显示列表、滚动偏移仍按原顺序发送。合并的只有生成帧请求。
+            self.pacing_stats[usize::from(self.script_frame_queued)] += 1;
+            self.script_frame_queued = true;
+            return;
+        }
+        self.submit_script_frame();
+    }
+
+    fn submit_script_frame(&mut self) {
+        self.script_frame_queued = false;
+        self.pacing_stats[2] += 1;
         // If canvas images for this rendering update are still in flight,
         // return and let `update_images` generate the frame.
         self.frame_delayer.set_pending_frame(true);
@@ -1214,17 +1436,22 @@ impl Painter {
         self.generate_frame(&mut transaction, RenderReasons::SCENE);
         self.send_transaction(transaction);
 
-        let waiting_pipelines = self.frame_delayer.take_waiting_pipelines();
-
-        self.send_to_constellation(
-            EmbedderToConstellationMessage::NoLongerWaitingOnAsynchronousImageUpdates(
-                waiting_pipelines,
-            ),
-        );
+        self.release_waiting_pipelines();
 
         self.frame_delayer.set_pending_frame(false);
         self.screenshot_taker
             .prepare_screenshot_requests_for_render(self)
+    }
+
+    fn release_waiting_pipelines(&mut self) {
+        if !self.frame_delayer.waiting_pipelines.is_empty() {
+            let pipelines = self.frame_delayer.take_waiting_pipelines();
+            self.send_to_constellation(
+                EmbedderToConstellationMessage::NoLongerWaitingOnAsynchronousImageUpdates(
+                    pipelines,
+                ),
+            );
+        }
     }
 
     fn serializable_image_data_to_image_data_maybe_caching(
@@ -1235,7 +1462,10 @@ impl Painter {
     ) -> ImageData {
         match data {
             SerializableImageData::Raw(shared_memory) => {
-                let data = shared_memory.into_arc_vec();
+                let mut data = shared_memory.into_arc_vec();
+                if self.partitioned && !is_animated_image {
+                    data = self.shared_bytes.image(data);
+                }
                 if is_animated_image {
                     self.animation_image_cache.insert(key, Arc::clone(&data));
                 }
@@ -1290,13 +1520,7 @@ impl Painter {
         if self.frame_delayer.ready_to_generate_frame() {
             self.frame_delayer.set_pending_frame(false);
             self.generate_frame(&mut txn, RenderReasons::SCENE);
-            let waiting_pipelines = self.frame_delayer.take_waiting_pipelines();
-
-            self.send_to_constellation(
-                EmbedderToConstellationMessage::NoLongerWaitingOnAsynchronousImageUpdates(
-                    waiting_pipelines,
-                ),
-            );
+            self.release_waiting_pipelines();
 
             self.screenshot_taker
                 .prepare_screenshot_requests_for_render(&*self);
@@ -1311,6 +1535,10 @@ impl Painter {
         canvas_epoch: Epoch,
         image_keys: Vec<ImageKey>,
     ) {
+        // 新图像依赖属于下一次提交，不能扣住更早的普通帧。
+        if self.script_frame_queued {
+            self.submit_script_frame();
+        }
         self.frame_delayer
             .add_delay(pipeline_id, canvas_epoch, image_keys);
     }
@@ -1323,7 +1551,10 @@ impl Painter {
     ) {
         // In single process mode, this avoids a copy, as it only clones the
         // GenericSharedMemory which has cheap clones.
-        let data = Arc::unwrap_or_clone(data).into_arc_vec();
+        let mut data = Arc::unwrap_or_clone(data).into_arc_vec();
+        if self.partitioned {
+            data = self.shared_bytes.font(data);
+        }
         let mut transaction = Transaction::new();
         transaction.update_resources(vec![ResourceUpdate::AddFont(webrender::AddFont::Raw(
             font_key, data, index,
@@ -1430,11 +1661,18 @@ impl Painter {
 
         let mut transaction = Transaction::new();
         for pipeline_id in webview_renderer.pipelines.keys() {
+            self.retained.forget(pipeline_id.into());
             transaction.remove_pipeline(pipeline_id.into());
         }
+        // 管线删除与根引用更新一并提交，不暴露引用已删除页面的中间场景。
+        if self.partitioned && webview_renderer.hidden() {
+            self.update_transaction_with_all_scroll_offsets(&mut transaction);
+        } else {
+            self.invalidate_canvas = true;
+            self.send_root_pipeline_display_list_in_transaction(&mut transaction);
+            self.generate_frame(&mut transaction, RenderReasons::SCENE);
+        }
         self.send_transaction(transaction);
-
-        self.send_root_pipeline_display_list();
     }
 
     pub(crate) fn is_empty(&mut self) -> bool {
@@ -1481,6 +1719,7 @@ impl Painter {
         }
         // 宿主已将全部页面隐藏并收缩交换链，恢复时会重新提交显示列表。
         if hidden && self.is_parked() {
+            self.retained.park();
             self.webrender_api.notify_memory_pressure();
         }
         self.send_root_pipeline_display_list();
@@ -1519,6 +1758,7 @@ impl Painter {
         &mut self,
         size: PhysicalSize<u32>,
         layout: &[(WebViewId, DeviceIntRect)],
+        sync_visibility: bool,
     ) -> Result<(), SharedViewportError> {
         let max = self
             .webrender_renderer
@@ -1545,18 +1785,18 @@ impl Painter {
             }
             regions.insert(id, rect);
         }
-        if self
-            .webview_renderers
-            .iter()
-            .any(|(id, view)| view.needs_viewport() && !regions.contains_key(id))
+        if !sync_visibility &&
+            self.webview_renderers
+                .iter()
+                .any(|(id, view)| view.needs_viewport() && !regions.contains_key(id))
         {
             return Err(SharedViewportError::MissingView);
         }
-        self.apply_viewports(size, Some(&regions))
+        self.apply_viewports(size, Some(&regions), sync_visibility)
     }
 
     pub(crate) fn resize_rendering_context(&mut self, size: PhysicalSize<u32>) {
-        if self.apply_viewports(size, None).is_err() {
+        if self.apply_viewports(size, None, false).is_err() {
             error!("无法调整绘图上下文尺寸");
         }
     }
@@ -1565,6 +1805,7 @@ impl Painter {
         &mut self,
         size: PhysicalSize<u32>,
         regions: Option<&FxHashMap<WebViewId, DeviceIntRect>>,
+        sync_visibility: bool,
     ) -> Result<(), SharedViewportError> {
         let resized = self.rendering_context.size() != size;
         if !resized && !self.partitioned && regions.is_none() {
@@ -1593,14 +1834,51 @@ impl Painter {
                     None => (ViewportMode::Waiting, renderer.rect),
                 },
             };
+            // 先校验全部区域并确认表面分配成功，避免部分页面提前进入隐藏状态。
+            if sync_visibility && mode == ViewportMode::Waiting {
+                if !renderer.hidden() {
+                    // 根场景不再引用此分区，释放相等性校验用的副本，保留真实管线。
+                    for pipeline in renderer.pipelines.keys() {
+                        self.retained.forget((*pipeline).into());
+                    }
+                }
+                changed |= renderer.set_hidden(true);
+                self.screenshot_taker
+                    .fail_requests(*id, ScreenshotCaptureError::CouldNotReadImage);
+            }
             changed |= renderer.set_viewport(mode, rect);
+            if sync_visibility && mode == ViewportMode::Region {
+                changed |= renderer.set_hidden(false);
+            }
         }
         if changed {
             self.invalidate_canvas = true;
             if self.is_parked() {
+                self.retained.park();
+                self.occupancy = CanvasOccupancy::default();
+                self.drain_on_release = false;
                 self.webrender_api.notify_memory_pressure();
+            } else if resized && self.partitioned && self.rendering_context.retains_back_buffer() {
+                // 常驻页退出首批合成时可能始终留有一页可见。大幅缩容后归还旧瓦片，
+                // 不丢文档或根列表。以最近高水位计量，分多次缩小也只需回收一次。
+                let area = u64::from(size.width) * u64::from(size.height);
+                let members = if sync_visibility {
+                    regions.map_or(0, |layout| layout.len())
+                } else {
+                    0
+                };
+                let pressure = self.occupancy.update(area, members);
+                self.drain_on_release = pressure
+                    && self.rendering_context.use_compact_texture_cache()
+                    && std::env::var("DRIFOX_STAGE20").as_deref() == Ok("1");
+                if pressure {
+                    self.webrender_api.notify_memory_pressure();
+                }
             }
             self.send_root_pipeline_display_list_in_transaction(&mut transaction);
+            if self.partitioned {
+                self.fence_geometry(&mut transaction);
+            }
             self.generate_frame(&mut transaction, RenderReasons::SCENE);
             self.send_transaction(transaction);
             self.set_needs_repaint(RepaintReason::Resize);
@@ -1750,20 +2028,35 @@ impl Painter {
         }
     }
 
-    pub(crate) fn handle_new_webrender_frame_ready(&mut self, repaint_needed: bool) {
-        // 暂停期间宿主不会调用 paint，仍要消费后端发出的纹理释放通知。
-        if self.is_parked() &&
-            self.rendering_context.make_current().is_ok() &&
-            let Some(renderer) = self.webrender_renderer.as_mut()
+    pub(crate) fn drain_parked_resources(&mut self, resources_ready: bool) {
+        // 新帧与资源回执可以分开抵达。普通帧不能提前消耗缩容时的清理机会。
+        if (self.is_parked() || (resources_ready && self.drain_on_release))
+            && self.rendering_context.make_current().is_ok()
+            && let Some(renderer) = self.webrender_renderer.as_mut()
         {
+            self.drain_on_release = false;
             self.rendering_context.prepare_for_rendering();
             renderer.update();
+            self.webrender_gl.flush();
         }
+    }
+
+    pub(crate) fn handle_new_webrender_frame_ready(&mut self, repaint_needed: bool) {
+        // 即使旧帧无损伤或整组已停放，也不能依赖宿主再次调用 paint。
+        if self.script_frame_queued &&
+            self.pending_frames.get() == 0 &&
+            (!repaint_needed || self.is_parked() || !self.paced)
+        {
+            self.submit_script_frame();
+        }
+        self.drain_parked_resources(false);
         if repaint_needed {
             self.refresh_cursor()
         }
 
-        if repaint_needed || self.animation_callbacks_running() {
+        if repaint_needed ||
+            (!self.independent_animation_clock() && self.animation_callbacks_running())
+        {
             self.set_needs_repaint(RepaintReason::NewWebRenderFrame);
         }
 
@@ -1776,7 +2069,11 @@ impl Painter {
         }
     }
 
-    pub(crate) fn webviews_needing_repaint(&self) -> Vec<WebViewId> {
+    pub(crate) fn webviews_needing_repaint(&mut self) -> Vec<WebViewId> {
+        if self.independent_animation_clock() && self.refresh_driver.tick_due() {
+            // 无需绘制时也推进回调，不会为此产生一次读回。
+            self.refresh_driver.clone().notify_will_paint(self);
+        }
         if self.needs_repaint() {
             // 一个共享上下文只需通知可见页面。全部隐藏时保留原来的清屏通知。
             let notify_all = self.webview_renderers.len() == 1 ||
@@ -1803,13 +2100,18 @@ impl Painter {
 }
 
 /// Send the scroll offsets of all active scroll nodes in the given scroll tree to WebRender.
-fn append_scroll_offsets_for_scroll_tree(scroll_tree: &ScrollTree, transaction: &mut Transaction) {
-    for node in scroll_tree.nodes.iter() {
+fn append_scroll_offsets_for_scroll_tree(
+    details: &crate::pipeline_details::PipelineDetails,
+    transaction: &mut Transaction,
+    include_zero: bool,
+) {
+    for &index in &details.scroll_nodes {
+        let node = &details.scroll_tree.nodes[index];
         let (Some(offset), Some(external_id)) = (node.offset(), node.external_id()) else {
             continue;
         };
         // Skip scroll offsets that are zero, as they are the default.
-        if offset == LayoutVector2D::zero() {
+        if !include_zero && offset == LayoutVector2D::zero() {
             continue;
         }
         transaction.set_scroll_offsets(

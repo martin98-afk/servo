@@ -123,12 +123,39 @@ impl Shaper {
 }
 
 impl Shaper {
+    // 流式排版只接受每字恰好一个独立字形的基本汉字。必须检查实际塑形结果，
+    // 不能按字体名猜测连字、上下文替换或字偶距是否会跨越揭示边界。
+    pub(crate) fn shape_independent_han(
+        &self,
+        font: &Font,
+        text: &str,
+        options: &ShapingOptions,
+        features: &[(Tag, u32)],
+    ) -> Option<(ShapedText, bool)> {
+        let result = self.shaped_glyph_data(font, text, options, features, true);
+        let glyphs = result.data.glyph_infos();
+        if glyphs.len() != text.len() / 3 ||
+            glyphs.iter().enumerate().any(|(i, g)| {
+                g.cluster as usize != i * 3 || g.unsafe_to_break() || g.glyph_id == 0
+            })
+        {
+            return None;
+        }
+        // 可断行不等于能在一侧编辑。旧段与新段都必须明确返回安全拼接标志。
+        let spliceable = glyphs.iter().all(|glyph| !glyph.unsafe_to_concat());
+        Some((
+            ShapedText::with_shaped_glyph_data(text, options, &result),
+            spliceable,
+        ))
+    }
+
     pub(crate) fn shaped_glyph_data(
         &self,
         font: &Font,
         text: &str,
         options: &crate::ShapingOptions,
         font_features: &[(Tag, u32)],
+        check_splice: bool,
     ) -> HarfrustGlyphShapingResult {
         let is_top_to_bottom = options.flags.contains(ShapingFlags::TOP_TO_BOTTOM);
         let direction = if is_top_to_bottom {
@@ -163,6 +190,9 @@ impl Shaper {
         });
 
         let mut buffer = Buffer::new();
+        if check_splice {
+            buffer.set_flags(buffer.flags() | harfrust::BufferFlags::PRODUCE_UNSAFE_TO_CONCAT);
+        }
         buffer.set_cluster_level(ClusterLevel::MonotoneCharacters);
         buffer.set_direction(direction);
         buffer.set_script(script);
@@ -200,7 +230,7 @@ impl Shaper {
         ShapedText::with_shaped_glyph_data(
             text,
             options,
-            &self.shaped_glyph_data(font, text, options, font_features),
+            &self.shaped_glyph_data(font, text, options, font_features, false),
         )
     }
 

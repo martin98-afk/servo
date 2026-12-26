@@ -93,6 +93,8 @@ impl BatchSlicer<'_> {
         let text_style = parent_style.get_inherited_text();
         let mut break_at_start =
             self.line_breaker.take_additional_break_at_start() == Some(range.start);
+        let uniform_han =
+            self.line_breaker.uses_han_breaks() && text_style.word_break != WordBreak::KeepAll;
         let linebreaks = self
             .line_breaker
             .advance_to_linebreaks_in_range(segment.byte_range.clone());
@@ -101,7 +103,24 @@ impl BatchSlicer<'_> {
         let mut current_character_offset =
             segment.character_range.start - self.character_offset_origin;
 
-        let mut slices = Vec::with_capacity(linebreaks.len());
+        // 基本汉字没有空白字符，每个断点前进一个 Unicode 标量。仍由原切片器处理跨字符字形。
+        if uniform_han {
+            break_at_start |= linebreaks.first() == Some(&range.start);
+            let count = (range.end.0 - range.start.0) / 3;
+            let mut slices = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                current_character_offset += Utf32CodeUnits(1);
+                if let Some(slice) = self.slicer.slice_until_character_offset(
+                    current_character_offset,
+                    TrailingWhiteSpace::default(),
+                    false,
+                ) {
+                    slices.push(slice);
+                }
+            }
+            return (slices, break_at_start);
+        }
+        let mut slices = Vec::with_capacity(linebreaks.len() + 1);
         let mut maybe_push_slice_and_update_character_offset = |slice_text: &str| {
             current_character_offset += Utf32CodeUnits::length_of(AssumeUnder4GB, slice_text);
             let (trailing_white_space, all_white_space) =
@@ -381,6 +400,58 @@ impl<'a> ShapingQueue<'a> {
     /// it will be shaped and the resulting [`ShapedTextSlice`]s will be assigned to their
     /// originating [`TextRun`]s.
     pub(crate) fn flush(&mut self) {
+        let uniform =
+            self.line_breaker.uses_han_breaks() && self.byte_range.start == Utf8CodeUnits(0);
+        let prepared = if *super::stream_plan::ENABLED
+            && self.byte_range.end.0 as usize == self.text.len()
+            && (uniform
+                || (*super::stream_plan::CHAIN
+                    && (96..=12288).contains(&(self.byte_range.end.0 - self.byte_range.start.0))))
+            && let [entry] = self.queue.as_slice()
+        {
+            let style = entry
+                .text_run
+                .borrow()
+                .inline_styles()
+                .style
+                .borrow()
+                .clone();
+            if uniform {
+                super::stream_plan::visible_runs(self.text, &entry.info, &style, None)
+            } else if style
+                .custom_properties()
+                .get_for_cssom(&style::Atom::from("dfx-live-tail"))
+                .is_some()
+            {
+                // 标点可能来自另一字体。只在自然分段边界之后续接最后一个完整批次。
+                let tail = &self.text[self.byte_range.start.0 as usize..];
+                let points = self.line_breaker.tail_breaks(self.byte_range.start);
+                super::stream_plan::visible_runs(tail, &entry.info, &style, Some(&points))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(runs) = prepared {
+            let at_start = self
+                .line_breaker
+                .advance_to_linebreaks_in_range(self.byte_range.clone())
+                .first()
+                == Some(&self.byte_range.start);
+            let entry = self.queue.pop().unwrap();
+            let mut run = entry.text_run.borrow_mut();
+            let TextRunItem::TextSegment(segment) = &mut run.items[entry.index_in_text_run] else {
+                unreachable!()
+            };
+            // 下次普通重排不能误用含未揭示后缀的全文塑形数据。
+            segment.shaped_text = None;
+            segment.runs = runs;
+            segment.break_at_start = self.line_breaker.take_additional_break_at_start()
+                == Some(self.byte_range.start)
+                || at_start;
+            return;
+        }
         let Some(shaped_text) = self.shape_batch() else {
             return;
         };
@@ -402,7 +473,7 @@ impl<'a> ShapingQueue<'a> {
                 &mut text_run.items[entry.index_in_text_run]
             {
                 text_segment.shaped_text = Some(shaped_text.clone());
-                text_segment.runs = runs;
+                text_segment.runs = super::text_run::RunSlices::Owned(runs);
                 text_segment.break_at_start = break_at_start;
             }
         }

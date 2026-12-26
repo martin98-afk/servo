@@ -226,6 +226,21 @@ impl<T: Serialize> fmt::Debug for GenericSender<T> {
 }
 
 impl<T: Serialize> GenericSender<T> {
+    /// 消息直接进入进程内队列，不经过 IPC 序列化。
+    pub fn is_local(&self) -> bool {
+        matches!(&self.0, GenericSenderVariants::Crossbeam(_))
+    }
+
+    /// 仅在两个发送端确定指向同一进程内队列时允许合并消息。
+    pub fn same_local_channel(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (GenericSenderVariants::Crossbeam(a), GenericSenderVariants::Crossbeam(b)) => {
+                a.same_channel(b)
+            },
+            _ => false,
+        }
+    }
+
     #[inline]
     pub fn send(&self, msg: T) -> SendResult {
         match &self.0 {

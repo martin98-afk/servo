@@ -38,6 +38,8 @@ pub(crate) struct ConstellationWebView {
 
     /// The [`PipelineId`] of the currently active pipeline at the top level of this WebView.
     pub active_top_level_pipeline_id: Option<PipelineId>,
+    /// 仅标记宿主显式加入的初始本地文档，不继承到后续导航或子框架。
+    pub shared_local_pipeline: Option<(PipelineId, u32)>,
 
     /// A counter for changes to [`Self::active_top_level_pipeline_id`].
     pub active_top_level_pipeline_epoch: Epoch,
@@ -135,6 +137,7 @@ impl ConstellationWebView {
             load_status: LoadStatus::Started,
             user_content_manager_id,
             active_top_level_pipeline_id: None,
+            shared_local_pipeline: None,
             active_top_level_pipeline_epoch: Epoch::default(),
             pending_changes: Default::default(),
             browsing_context_group,
@@ -181,6 +184,7 @@ impl ConstellationWebView {
             id: self.webview_id,
             theme: Cell::new(self.theme),
             has_system_focus: Cell::new(self.has_system_focus),
+            hidden: Cell::new(self.hidden),
         }
     }
 

@@ -394,7 +394,10 @@ impl WebGLThread {
                 self.remove_webgl_context(ctx_id);
             },
             WebGLMsg::WebGLCommand(ctx_id, command, backtrace) => {
-                self.handle_webgl_command(ctx_id, command, backtrace);
+                self.handle_webgl_commands(ctx_id, [(command, backtrace)]);
+            },
+            WebGLMsg::CommandBatch(ctx_id, commands) => {
+                self.handle_webgl_commands(ctx_id, commands);
             },
             WebGLMsg::WebXRCommand(_command) => {
                 #[cfg(feature = "webxr")]
@@ -504,18 +507,19 @@ impl WebGLThread {
             .map(|context| context.device.clone())
     }
 
-    /// Handles a WebGLCommand for a specific WebGLContext
-    fn handle_webgl_command(
+    /// 同一批命令只查询并绑定一次上下文，逐条保留原始 GL 校验。
+    fn handle_webgl_commands(
         &mut self,
         context_id: WebGLContextId,
-        command: WebGLCommand,
-        backtrace: WebGLCommandBacktrace,
+        commands: impl IntoIterator<Item = (WebGLCommand, WebGLCommandBacktrace)>,
     ) {
         if self.cached_context_info.get_mut(&context_id).is_none() {
             return;
         }
-        let data = self.make_current_if_needed_mut(context_id);
-        if let Some(data) = data {
+        let Some(data) = self.make_current_if_needed_mut(context_id) else {
+            return;
+        };
+        for (command, backtrace) in commands {
             WebGLImpl::apply(
                 &data.device,
                 &data.ctx,

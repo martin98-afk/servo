@@ -27,6 +27,8 @@ mod pinch_zoom;
 mod pipeline_details;
 mod refresh_driver;
 mod render_notifier;
+mod resources;
+mod retained;
 mod screenshot;
 mod touch;
 mod web_content_animation;
