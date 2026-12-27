@@ -1561,10 +1561,7 @@ impl InitialFlexLineLayout<'_> {
         let mut item_used_cross_sizes = Vec::with_capacity(item_count);
         let mut item_margins = Vec::with_capacity(item_count);
         for item in self.items.iter_mut() {
-            let cross_axis = match flex_context.config.flex_axis {
-                FlexAxis::Row => LogicalAxis::Block,
-                FlexAxis::Column => LogicalAxis::Inline,
-            };
+            let cross_axis = item.item.cross_axis(flex_context);
             let layout = &mut item.layout_result;
             let get_content_size = || match cross_axis {
                 LogicalAxis::Block => layout.content_block_size.into(),
@@ -1859,8 +1856,15 @@ impl FlexItem<'_> {
             (used_main_size, cross_size)
         } else {
             let cross_size = used_cross_size_override.unwrap_or_else(|| {
-                let stretch_size =
-                    containing_block.inline_stretch_size(self.pbm_auto_is_zero.cross);
+                // 正交书写的行内轴沿容器的块轴。用容器宽度限制竖排文字会逐字换列。
+                let stretch_size = match flex_axis {
+                    FlexAxis::Row => {
+                        containing_block.block_stretch_size(self.pbm_auto_is_zero.cross)
+                    },
+                    FlexAxis::Column => {
+                        containing_block.inline_stretch_size(self.pbm_auto_is_zero.cross)
+                    },
+                };
                 self.content_cross_sizes.resolve(
                     LogicalAxis::Inline,
                     Size::FitContent,
@@ -2209,6 +2213,19 @@ impl FlexItem<'_> {
         )
     }
 
+    /// 用子项自己的书写方向选择固有尺寸。预估和最终对齐必须使用同一条轴。
+    fn cross_axis(&self, context: &FlexContext) -> LogicalAxis {
+        if cross_axis_is_item_block_axis(
+            context.config.writing_mode.is_horizontal(),
+            self.box_.style().writing_mode.is_horizontal(),
+            context.config.flex_axis,
+        ) {
+            LogicalAxis::Block
+        } else {
+            LogicalAxis::Inline
+        }
+    }
+
     /// The used cross size of this item in a flex line with the given cross size.
     /// <https://drafts.csswg.org/css-flexbox/#algo-stretch>
     fn used_cross_size(
@@ -2242,8 +2259,8 @@ impl FlexItem<'_> {
         used_main_size: Au,
         line_cross_size: Au,
     ) -> Option<Au> {
-        match flex_context.config.flex_axis {
-            FlexAxis::Column => Some(self.used_cross_size(
+        match self.cross_axis(flex_context) {
+            LogicalAxis::Inline => Some(self.used_cross_size(
                 LogicalAxis::Inline,
                 line_cross_size,
                 || self.inline_content_sizes(flex_context, used_main_size),
@@ -2252,7 +2269,7 @@ impl FlexItem<'_> {
             // The content size in the block axis is only known after laying out the item.
             // This is the same resolution as after the layout, so unlike an extrinsic
             // resolution, it's exact when intrinsic minimum or maximum sizes are involved.
-            FlexAxis::Row => {
+            LogicalAxis::Block => {
                 let ratio_dependent_block_size =
                     compute_ratio_dependent_block_size(self.preferred_aspect_ratio, used_main_size);
                 let mut needs_content_size = false;
@@ -2753,7 +2770,20 @@ impl FlexItemBox {
         let pbm_auto_is_zero = content_box_sizes_and_pbm
             .pbm
             .sums_auto_is_zero(Default::default());
-        let inline_stretch_size = containing_block.inline_stretch_size(pbm_auto_is_zero.inline);
+        // 与最终布局使用同一条行内轴求内容尺寸。尺寸约束和边距以容器方向存储。
+        let orthogonal = self.style().writing_mode.is_horizontal()
+            != containing_block.style.writing_mode.is_horizontal();
+        let (inline_stretch_size, inline_sizes) = if orthogonal {
+            (
+                containing_block.block_stretch_size(pbm_auto_is_zero.block),
+                &content_box_sizes_and_pbm.content_box_sizes.block,
+            )
+        } else {
+            (
+                containing_block.inline_stretch_size(pbm_auto_is_zero.inline),
+                &content_box_sizes_and_pbm.content_box_sizes.inline,
+            )
+        };
 
         // We are computing the intrinsic block size, so the tentative block size that we use
         // as an input to the intrinsic inline sizes needs to ignore the values of the sizing
@@ -2776,8 +2806,6 @@ impl FlexItemBox {
             })
             .unwrap_or_default();
 
-        // TODO: This is wrong if the item writing mode is different from the flex
-        // container's writing mode.
         let inline_size = LazyCell::new(|| {
             let get_content_size = || {
                 self.inline_content_sizes(
@@ -2787,7 +2815,7 @@ impl FlexItemBox {
                     containing_block.style.writing_mode,
                 )
             };
-            content_box_sizes_and_pbm.content_box_sizes.inline.resolve(
+            inline_sizes.resolve(
                 LogicalAxis::Inline,
                 automatic_inline_size,
                 Au::zero,

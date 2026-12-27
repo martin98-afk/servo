@@ -36,7 +36,7 @@ use webrender_api::ImageKey;
 
 use crate::SharedStyle;
 use crate::containing_block::{ConstraintSpace, ContainingBlock};
-use crate::context::{LayoutContext, LayoutImageCacheResult};
+use crate::context::{LayoutContext, LayoutImageCacheResult, ResolveImageError};
 use crate::dom::NodeExt;
 use crate::fragment_tree::{
     BaseFragment, BaseFragmentInfo, CollapsedBlockMargins, Fragment, FragmentAndLogicalRect,
@@ -161,6 +161,7 @@ pub(crate) enum ReplacedContentKind {
     SVGElement {
         vector_image: Option<VectorImage>,
         has_viewbox: bool,
+        needs_snapshot: bool,
         svg_id: Uuid,
     },
     Audio,
@@ -288,31 +289,28 @@ impl ReplacedContents {
             ratio,
         };
 
-        let svg_source = match svg_data.source {
-            None => {
-                // The SVGSVGElement is not yet serialized, so we add it to a list
-                // and hand it over to script to peform the serialization.
-                context
-                    .image_resolver
-                    .queue_svg_element_for_serialization(node);
+        let resolver = &context.image_resolver;
+        let cached_image = match svg_data.source {
+            Some(Ok(source)) => match resolver.get_cached_image_for_url(
+                node.opaque(),
+                source,
+                LayoutImageDestination::BoxTreeConstruction,
+                InternalRequest::Yes,
+            ) {
+                Ok(image) => Some(image),
+                Err(ResolveImageError::LoadError) if svg_data.needs_snapshot => {
+                    resolver.queue_svg_element_for_serialization(node.opaque());
+                    None
+                },
+                Err(_) => None,
+            },
+            // 序列化失败的版本仅在 DOM 再次变化时重试。
+            Some(Err(())) if !svg_data.needs_snapshot => None,
+            _ => {
+                resolver.queue_svg_element_for_serialization(node.opaque());
                 None
             },
-            // If `svg_source_result` is `Err()`, it means that the previous attempt
-            // had errored, then don't attempt to serialize again.
-            Some(svg_source_result) => svg_source_result.ok(),
         };
-
-        let cached_image = svg_source.and_then(|svg_source| {
-            context
-                .image_resolver
-                .get_cached_image_for_url(
-                    node.opaque(),
-                    svg_source,
-                    LayoutImageDestination::BoxTreeConstruction,
-                    InternalRequest::Yes,
-                )
-                .ok()
-        });
 
         let vector_image = cached_image.map(|image| match image {
             Image::Vector(mut vector_image) => {
@@ -326,6 +324,7 @@ impl ReplacedContents {
             ReplacedContentKind::SVGElement {
                 vector_image,
                 has_viewbox: svg_data.view_box_ratio.is_some(),
+                needs_snapshot: svg_data.needs_snapshot,
                 svg_id: svg_data.svg_id,
             },
             natural_size,
@@ -639,6 +638,7 @@ impl ReplacedContents {
             ReplacedContentKind::SVGElement {
                 vector_image,
                 has_viewbox,
+                needs_snapshot,
                 svg_id,
             } => {
                 let Some(vector_image) = vector_image else {
@@ -710,6 +710,7 @@ impl ReplacedContents {
                         raster_size,
                         tag.node,
                         vector_image.svg_id,
+                        *needs_snapshot,
                     )
                     .and_then(|image| image.id)
                     .map(|image_key| {

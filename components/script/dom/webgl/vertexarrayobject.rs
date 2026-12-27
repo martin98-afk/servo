@@ -246,7 +246,8 @@ impl VertexArrayObject {
                 continue;
             }
             // https://www.khronos.org/registry/webgl/specs/latest/1.0/#6.6
-            if required_len > 0 && instance_count > 0 {
+            // 索引绘制在此处不知道最大顶点索引，实例缓冲区的长度仍可独立校验。
+            if instance_count > 0 && (required_len > 0 || attrib.divisor != 0) {
                 let max_vertices = attrib.max_vertices();
                 if attrib.divisor == 0 {
                     if max_vertices < required_len {
@@ -260,8 +261,15 @@ impl VertexArrayObject {
                 }
             }
         }
+        // 只有 WebGL 1 的 ANGLE_instanced_arrays 要求存在除数为零的属性。
+        // WebGL 2 可以完全用 gl_VertexID 生成顶点，只从缓冲区读取实例数据。
         if has_active_attrib && !has_divisor_0 {
-            return Err(WebGLError::InvalidOperation);
+            let Some(context) = self.droppable.borrow().context.root() else {
+                return Err(WebGLError::ContextLost);
+            };
+            if context.webgl_version() == WebGLVersion::WebGL1 {
+                return Err(WebGLError::InvalidOperation);
+            }
         }
         Ok(())
     }

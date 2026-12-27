@@ -2527,7 +2527,7 @@ where
     /// Returns `None` on every failure path, so callers can always reply to script.
     #[cfg(feature = "webgpu")]
     fn webgpu_chan_for_pipeline(
-        &self,
+        &mut self,
         webview_id: WebViewId,
         source_pipeline_id: PipelineId,
     ) -> Option<WebGPU> {
@@ -2538,7 +2538,7 @@ where
             warn!("WebView ({webview_id:?}) not found when handling WebGPU request");
             return None;
         };
-        let Some(source_pipeline) = self.pipelines.get(&source_pipeline_id) else {
+        let Some(source_pipeline) = self.pipelines.get_mut(&source_pipeline_id) else {
             warn!("{source_pipeline_id}: ScriptMsg from closed pipeline");
             return None;
         };
@@ -2547,6 +2547,8 @@ where
             return None;
         };
 
+        // 组只持有事件循环的弱引用。最后一个使用 WebGPU 的管线退出后才关闭通道。
+        source_pipeline.webgpu_group = Some(Rc::clone(&browsing_context_group));
         let mut browsing_context_group = browsing_context_group.borrow_mut();
         match browsing_context_group.webgpus.entry(host) {
             Entry::Vacant(v) => start_webgpu_thread(

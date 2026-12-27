@@ -225,6 +225,8 @@ pub struct HTMLCanvasData {
 pub struct SVGElementData<'dom> {
     /// The SVG's XML source represented as a base64 encoded `data:` url.
     pub source: Option<Result<ServoUrl, ()>>,
+    /// 当前快照生成后，SVG 子树是否又发生过变更。
+    pub needs_snapshot: bool,
     pub view_box_ratio: Option<f32>,
     pub width: Option<&'dom AttrValue>,
     pub height: Option<&'dom AttrValue>,

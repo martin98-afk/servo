@@ -377,7 +377,7 @@ impl IntersectionObserver {
         cx: &mut JSContext,
         document: &Document,
         time: CrossProcessInstant,
-        root_bounds: Rect<Au, CSSPixel>,
+        root_bounds: Option<Rect<Au, CSSPixel>>,
         bounding_client_rect: Rect<Au, CSSPixel>,
         intersection_rect: Rect<Au, CSSPixel>,
         is_intersecting: bool,
@@ -397,7 +397,7 @@ impl IntersectionObserver {
             )
         };
 
-        let root_bounds = rect_to_domrectreadonly(root_bounds);
+        let root_bounds = root_bounds.map(&mut rect_to_domrectreadonly);
         let bounding_client_rect = rect_to_domrectreadonly(bounding_client_rect);
         let intersection_rect = rect_to_domrectreadonly(intersection_rect);
 
@@ -412,7 +412,7 @@ impl IntersectionObserver {
             self.owner_doc.window(),
             None,
             time,
-            Some(&root_bounds),
+            root_bounds.as_deref(),
             &bounding_client_rect,
             &intersection_rect,
             is_intersecting,
@@ -546,7 +546,9 @@ impl IntersectionObserver {
         // > indicating the amount the top, right, bottom, and left edges, respectively, are offset by,
         // > with positive lengths indicating an outward offset. Percentages are resolved relative to
         // > the width of the undilated rectangle.
-        // TODO(stevennovaryo): add check for same-origin-domain
+        if self.has_remote_implicit_root() {
+            return intersection_rectangle;
+        }
         intersection_rectangle.map(|intersection_rectangle| {
             let margin = Self::resolve_percentages_with_basis(
                 &self.root_margin.borrow(),
@@ -554,6 +556,10 @@ impl IntersectionObserver {
             );
             intersection_rectangle.outer_rect(margin)
         })
+    }
+
+    fn has_remote_implicit_root(&self) -> bool {
+        self.root.is_none() && self.owner_doc.window().top_level_document_if_local().is_none()
     }
 
     /// Return root or try to get the top-level browsing context document in case if this is a implicit root.
@@ -566,6 +572,12 @@ impl IntersectionObserver {
                 .owner_doc
                 .window()
                 .top_level_document_if_local()
+                // 顶层文档在另一脚本线程时，先按本地框架视口裁剪。
+                // 跨线程祖先的额外裁剪需要合成器提供可见区域。
+                .or_else(|| {
+                    (self.owner_doc.is_fully_active() && !self.owner_doc.window().is_top_level())
+                        .then(|| self.owner_doc.as_rooted())
+                })
                 .map(ElementOrDocument::Document),
         }
     }
@@ -583,6 +595,7 @@ impl IntersectionObserver {
         cx: &mut JSContext,
         target: &Element,
         maybe_root_bounds: Option<Rect<Au, CSSPixel>>,
+        scroll_margin: Option<&IntersectionObserverMargin>,
     ) -> IntersectionObservationOutput {
         // Step 5
         // > If the intersection root is not the implicit root, and target is not in
@@ -639,7 +652,7 @@ impl IntersectionObserver {
             &root_intersection,
             root_bounds,
             target_rect,
-            &self.scroll_margin.borrow(),
+            scroll_margin,
         );
         let intersection_rect = maybe_intersection_rect.unwrap_or_default();
 
@@ -718,6 +731,9 @@ impl IntersectionObserver {
         time: CrossProcessInstant,
         root_bounds: Option<Rect<Au, CSSPixel>>,
     ) {
+        // 对远程隐式根隐藏根边界，并忽略可扩展观察区域的外边距。
+        let remote_root = self.has_remote_implicit_root();
+        let scroll_margin = (!remote_root).then(|| self.scroll_margin.borrow());
         for target in &*self.observation_targets.borrow() {
             // Step 1
             // > Let registration be the IntersectionObserverRegistration record in target’s internal
@@ -737,8 +753,12 @@ impl IntersectionObserver {
             registration.last_update_time.set(time);
 
             // step 4-14
-            let intersection_output =
-                self.maybe_compute_intersection_output(cx, target, root_bounds);
+            let intersection_output = self.maybe_compute_intersection_output(
+                cx,
+                target,
+                root_bounds,
+                scroll_margin.as_deref(),
+            );
 
             // Step 15-17
             // > 15. Let previousThresholdIndex be the registration’s previousThresholdIndex property.
@@ -758,13 +778,11 @@ impl IntersectionObserver {
                 intersection_output.is_intersecting != previous_is_intersecting ||
                 intersection_output.is_visible != previous_is_visible
             {
-                // TODO(stevennovaryo): Per IntersectionObserverEntry interface, the rootBounds
-                //                      should be null for cross-origin-domain target.
                 self.queue_an_intersectionobserverentry(
                     cx,
                     document,
                     time,
-                    intersection_output.root_bounds,
+                    (!remote_root).then_some(intersection_output.root_bounds),
                     intersection_output.target_rect,
                     intersection_output.intersection_rect,
                     intersection_output.is_intersecting,
@@ -994,7 +1012,7 @@ fn compute_the_intersection(
     root: &ElementOrDocument,
     root_bounds: Rect<Au, CSSPixel>,
     mut intersection_rect: Rect<Au, CSSPixel>,
-    scroll_margin: &IntersectionObserverMargin,
+    scroll_margin: Option<&IntersectionObserverMargin>,
 ) -> Option<Rect<Au, CSSPixel>> {
     // > 1. Let intersectionRect be the result of getting the bounding box for target.
     // We had delegated the computation of this to the caller of the function.
@@ -1065,7 +1083,9 @@ fn compute_the_intersection(
                 .padding_box_without_reflow()
         {
             let container_padding_box =
-                if containing_element.establishes_scroll_container_without_reflow() {
+                if let Some(scroll_margin) = scroll_margin &&
+                    containing_element.establishes_scroll_container_without_reflow()
+                {
                     let margin = IntersectionObserver::resolve_percentages_with_basis(
                         scroll_margin,
                         container_padding_box,

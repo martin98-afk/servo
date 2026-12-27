@@ -83,7 +83,9 @@ mod hit_test;
 mod paint_timing_handler;
 mod paint_traversal;
 mod painted_region;
+mod shape_mask;
 mod stacking_context;
+mod text_mask;
 
 pub(crate) use hit_test::{ClosestFragmentSearch, HitTest};
 pub(crate) use paint_timing_handler::{
@@ -186,6 +188,9 @@ pub(crate) struct DisplayListBuilder<'a> {
     /// A mapping from [`ClipId`] To WebRender [`ClipChainId`] used when building this WebRender
     /// display list.
     clip_map: Vec<ClipChainId>,
+
+    /// 仅在对应的层叠上下文合成时使用，子图元仍走矩形快速路径。
+    shape_clips: rustc_hash::FxHashMap<ClipId, ClipChainId>,
 
     /// An [`ImageResolver`] to use during display list construction.
     image_resolver: Arc<ImageResolver>,
@@ -306,6 +311,7 @@ impl DisplayListBuilder<'_> {
             inspector_highlight: highlighted_dom_node.map(InspectorHighlight::for_node),
             paint_body_background: true,
             clip_map: Default::default(),
+            shape_clips: Default::default(),
             image_resolver,
             device_pixel_ratio,
             paint_timing_handler,
@@ -477,6 +483,11 @@ impl DisplayListBuilder<'_> {
         let clip_chain_id = self
             .wr()
             .define_clip_chain(parent_clip_chain_id, [new_clip_id]);
+        if let Some(path) = &clip.path {
+            let mask = path.define_clip(self, spatial_id, clip.rect);
+            let chain = self.wr().define_clip_chain(parent_clip_chain_id, [mask]);
+            self.shape_clips.insert(clip.id, chain);
+        }
         self.clip_map.push(clip_chain_id);
         clip_chain_id
     }
@@ -497,6 +508,7 @@ impl DisplayListBuilder<'_> {
 
         Some(self.add_clip_to_display_list(&Clip {
             id: ClipId(self.clip_map.len()),
+            path: None,
             radii,
             rect,
             parent_scroll_node_id: state.spatial_id,
@@ -626,7 +638,18 @@ impl DisplayListBuilder<'_> {
         // passing Some(ClipChainId::INVALID) causes a panic.
         let clip_chain_id = match stacking_context.clip_id {
             ClipId::INVALID => None,
-            clip_id => Some(self.clip_chain_id(clip_id)),
+            clip_id => {
+                let shape = self.shape_clips.get(&clip_id).filter(|_| {
+                    matches!(&stacking_context.fragment, StackingContextFragments::Fragment(fragment)
+                        if fragment.style().get_svg().clip_path != ComputedClipPath::None)
+                });
+                if let Some(mask) = shape {
+                    stacking_context_flags.insert(StackingContextFlags::FORCED_ISOLATION);
+                    Some(*mask)
+                } else {
+                    Some(self.clip_chain_id(clip_id))
+                }
+            },
         };
         let spatial_id = self.spatial_id(stacking_context.scroll_tree_node_id);
 
@@ -1453,6 +1476,26 @@ impl Fragment {
         let glyph_fill_color =
             parent_style.resolve_color(parent_style.get__webkit_text_fill_color());
 
+        let stroke_width = parent_style.get__webkit_text_stroke_width().to_f32_px();
+        if stroke_width > 0. {
+            let color = parent_style.resolve_color(parent_style.get__webkit_text_stroke_color());
+            if !color.is_transparent() {
+                let glyphs = retained_glyphs
+                    .as_deref()
+                    .unwrap_or(&builder.glyph_buffer)
+                    .to_vec();
+                text_mask::stroke(
+                    fragment,
+                    builder,
+                    &common,
+                    rect.to_webrender(),
+                    glyphs,
+                    stroke_width,
+                    rgba(color),
+                );
+            }
+        }
+
         builder.webrender_display_list_builder.push_text(
             &common,
             glyph_bounds,
@@ -1763,10 +1806,17 @@ impl<'a> BuilderForBoxFragment<'a> {
             //  value associated with the bottom-most background image layer.”
             let layer_index = b.background_image.0.len() - 1;
             let bounds = painter.painting_area(self, builder, layer_index);
-            let common = painter.common_properties(self, builder, state, layer_index, bounds);
+            let mut common = painter.common_properties(self, builder, state, layer_index, bounds);
+            let clipped = painter.clips_text(layer_index);
+            if clipped {
+                text_mask::begin_layer(builder, &mut common);
+            }
             builder
                 .wr()
                 .push_rect(&common, bounds, rgba(background_color));
+            if clipped {
+                builder.wr().pop_stacking_context();
+            }
 
             // From <https://www.w3.org/TR/paint-timing/#sec-terminology>:
             // First paint ... includes non-default background paint and the enclosing box of an iframe.
@@ -1911,8 +1961,8 @@ impl<'a> BuilderForBoxFragment<'a> {
             match resolved_image {
                 ResolvedImage::Gradient(_) | ResolvedImage::Color(_) => {
                     let intrinsic = NaturalSizes::empty();
-                    let Some(layer) =
-                        &background::layout_layer(self, painter, builder, state, index, intrinsic)
+                    let Some(mut layer) =
+                        background::layout_layer(self, painter, builder, state, index, intrinsic)
                     else {
                         continue;
                     };
@@ -1920,6 +1970,10 @@ impl<'a> BuilderForBoxFragment<'a> {
                     let needs_blending = layer.blend_mode != BackgroundBlendMode::Normal;
                     if needs_blending {
                         push_stacking_context(builder, layer.blend_mode, Default::default());
+                    }
+                    let clipped = painter.clips_text(index);
+                    if clipped {
+                        text_mask::begin_layer(builder, &mut layer.common);
                     }
 
                     match resolved_image {
@@ -1961,6 +2015,9 @@ impl<'a> BuilderForBoxFragment<'a> {
                         _ => {},
                     }
 
+                    if clipped {
+                        builder.wr().pop_stacking_context();
+                    }
                     if needs_blending {
                         builder.wr().pop_stacking_context();
                     }
@@ -1997,10 +2054,14 @@ impl<'a> BuilderForBoxFragment<'a> {
                     };
 
                     builder.image_keys.push(image_key);
-                    if let Some(layer) = layer {
+                    if let Some(mut layer) = layer {
                         let needs_blending = layer.blend_mode != BackgroundBlendMode::Normal;
                         if needs_blending {
                             push_stacking_context(builder, layer.blend_mode, Default::default());
+                        }
+                        let clipped = painter.clips_text(index);
+                        if clipped {
+                            text_mask::begin_layer(builder, &mut layer.common);
                         }
 
                         if layer.repeat {
@@ -2025,6 +2086,9 @@ impl<'a> BuilderForBoxFragment<'a> {
                             )
                         }
 
+                        if clipped {
+                            builder.wr().pop_stacking_context();
+                        }
                         if needs_blending {
                             builder.wr().pop_stacking_context();
                         }

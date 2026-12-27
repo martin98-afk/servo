@@ -2630,7 +2630,55 @@ impl Element {
             .any(|attr| attr.local_name() == local_name && attr.namespace() == &ns!())
     }
 
+    /// :has() 的匹配结果依赖后代或后续兄弟。沿 Stylo 已搜索的方向回溯，
+    /// 无关系选择器的页面只需一次标志检查，不扫描文档。
+    fn invalidate_relative_selectors(&self, no_gc: &NoGC) {
+        use ElementSelectorFlags as Flags;
+
+        let relevant = Flags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR_SIBLING |
+            Flags::ANCHORS_RELATIVE_SELECTOR |
+            Flags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT;
+        if !self.get_selector_flags().intersects(relevant) || !self.node.is_connected() {
+            return;
+        }
+        let doc = self.node.owner_document_unrooted(no_gc);
+        let invalidate = |anchor: &Element| {
+            let flags = anchor.get_selector_flags();
+            if flags.intersects(Flags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT) {
+                // 例如 section:has(.live) + aside 和 section:has(.live) .label。
+                let parent = anchor.node.GetParentElement();
+                let root = parent.as_deref().unwrap_or(anchor);
+                doc.ensure_pending_restyle(root).hint.insert(RestyleHint::restyle_subtree());
+                doc.note_dirty_element(no_gc, root);
+            } else if flags.intersects(Flags::ANCHORS_RELATIVE_SELECTOR) {
+                doc.ensure_pending_restyle(anchor).hint.insert(RestyleHint::RESTYLE_SELF);
+                doc.note_dirty_element(no_gc, anchor);
+            }
+        };
+        for node in self.node.inclusive_ancestors_unrooted(no_gc, ShadowIncluding::No) {
+            let Some(element) = node.downcast::<Element>() else {
+                break;
+            };
+            let flags = element.get_selector_flags();
+            if !flags.intersects(relevant) {
+                break;
+            }
+            invalidate(element);
+            if flags.intersects(Flags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING) {
+                for prev in element.node.preceding_siblings() {
+                    if let Some(sibling) = prev.downcast::<Element>() {
+                        invalidate(sibling);
+                    }
+                }
+            }
+            if !flags.intersects(Flags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR) {
+                break;
+            }
+        }
+    }
+
     pub(crate) fn will_mutate_attr(&self, cx: &mut JSContext, attr: AttrRef<'_>) {
+        self.invalidate_relative_selectors(cx.no_gc());
         self.upcast::<Node>()
             .owner_doc()
             .element_attr_will_change(cx, self, attr);
@@ -5735,6 +5783,23 @@ impl VirtualMethods for Element {
             s.children_changed(cx, mutation);
         }
 
+        self.invalidate_relative_selectors(cx.no_gc());
+        // 插入或移除的节点可能还没有选择器标志，检查变更点前的相邻元素。
+        if self.is_styled() &&
+            let ChildrenMutation::Append { prev } |
+                ChildrenMutation::Insert { prev, .. } |
+                ChildrenMutation::Replace { prev: Some(prev), .. } = *mutation
+        {
+            let previous = std::iter::once(DomRoot::from_ref(prev))
+                .chain(prev.preceding_siblings())
+                .find(|node| node.is::<Element>());
+            if let Some(el) = previous.as_ref().and_then(|node| node.downcast::<Element>()) &&
+                el.get_selector_flags()
+                    .intersects(ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING)
+            {
+                el.invalidate_relative_selectors(cx.no_gc());
+            }
+        }
         let flags = self.get_selector_flags();
         if flags.intersects(ElementSelectorFlags::HAS_SLOW_SELECTOR) {
             // All children of this node need to be restyled when any child changes.
@@ -6024,6 +6089,8 @@ impl Element {
             // Nothing to do
             return;
         }
+
+        self.invalidate_relative_selectors(no_gc);
 
         // Add a pending restyle for this node which captures a snapshot of the state
         // before the change.

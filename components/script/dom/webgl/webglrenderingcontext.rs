@@ -1386,15 +1386,17 @@ impl WebGLRenderingContext {
             0
         };
 
+        // 零个顶点时不会从实例缓冲区读取任何数据。
+        let instances_to_validate = if count == 0 { 0 } else { primcount as u32 };
         match self.webgl_version() {
             WebGLVersion::WebGL1 => self.current_vao(cx).validate_for_draw(
                 required_len,
-                primcount as u32,
+                instances_to_validate,
                 &current_program.active_attribs(),
             )?,
             WebGLVersion::WebGL2 => self.current_vao_webgl2(cx).validate_for_draw(
                 required_len,
-                primcount as u32,
+                instances_to_validate,
                 &current_program.active_attribs(),
             )?,
         };
@@ -1474,16 +1476,26 @@ impl WebGLRenderingContext {
             }
         }
 
-        // TODO(nox): Pass the correct number of vertices required.
+        // 零个顶点时不会从实例缓冲区读取任何数据。
+        let instances_to_validate = if count == 0 { 0 } else { primcount as u32 };
         match self.webgl_version() {
             WebGLVersion::WebGL1 => self.current_vao(cx).validate_for_draw(
-                0,
-                primcount as u32,
+                if instances_to_validate == 0 {
+                    0
+                } else {
+                    array_buffer.required_vertices(
+                        offset as usize,
+                        count as usize,
+                        type_size as usize,
+                    )?
+                },
+                instances_to_validate,
                 &current_program.active_attribs(),
             )?,
+            // TODO: WebGL 2 的索引还可由 GPU 复制，不能直接使用 WebGL 1 的脚本副本。
             WebGLVersion::WebGL2 => self.current_vao_webgl2(cx).validate_for_draw(
                 0,
-                primcount as u32,
+                instances_to_validate,
                 &current_program.active_attribs(),
             )?,
         };
@@ -1776,6 +1788,9 @@ impl WebGLRenderingContext {
             return self.webgl_error(InvalidValue);
         }
         let (sender, receiver) = generic_channel::channel().unwrap();
+        if target == constants::ELEMENT_ARRAY_BUFFER {
+            bound_buffer.update_indices(offset as usize, data);
+        }
         self.send_command(WebGLCommand::BufferSubData(
             target,
             offset as isize,

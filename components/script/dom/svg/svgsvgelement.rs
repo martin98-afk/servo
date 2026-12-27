@@ -31,8 +31,9 @@ use crate::dom::bindings::root::{DomRoot, LayoutDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::console::Console;
 use crate::dom::document::Document;
-use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::Element;
+use crate::dom::element::attributes::storage::AttrRef;
+use crate::dom::event::Event;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{CloneChildrenFlag, Node, NodeDamage, NodeTraits, UnbindContext};
@@ -44,9 +45,10 @@ pub(crate) struct SVGSVGElement {
     #[no_trace]
     uuid: Uuid,
     viewbox_ratio: Cell<Option<f32>>,
-    // The XML source of subtree rooted at this SVG element, serialized into
-    // a base64 encoded `data:` url. This is cached to avoid recomputation
-    // on each layout and must be invalidated when the subtree changes.
+    // 变更只标记一次。布局消费当前快照后，才将最新的 DOM 序列化为下一帧。
+    needs_snapshot: Cell<bool>,
+    // 每次点击从新快照的零时刻开始，避免重复播放时命中上一轮的缓存。
+    click_generation: Cell<u64>,
     #[no_trace]
     cached_serialized_data_url: AtomicRefCell<Option<Result<ServoUrl, ()>>>,
 }
@@ -62,6 +64,8 @@ impl SVGSVGElement {
             svggraphicselement: SVGGraphicsElement::new_inherited(local_name, prefix, document),
             uuid: Uuid::new_v4(),
             viewbox_ratio: Default::default(),
+            needs_snapshot: Cell::new(false),
+            click_generation: Cell::new(0),
             cached_serialized_data_url: Default::default(),
         }
     }
@@ -82,175 +86,247 @@ impl SVGSVGElement {
         )
     }
 
-    pub(crate) fn serialize_and_cache_subtree(&self, cx: &mut js::context::JSContext) {
-        let document_fragment = self.owner_document().CreateDocumentFragment(cx);
-        let cloned_node = Node::clone(
-            cx,
-            self.upcast(),
-            None,
-            CloneChildrenFlag::CloneChildren,
-            None,
-        );
-        if document_fragment
-            .upcast::<Node>()
-            .AppendChild(cx, &cloned_node)
-            .is_err()
-        {
-            error!("Unable to clone SVG tree");
-            *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
+    pub(crate) fn serialize_and_cache_subtree(&self) {
+        let mut xml_source = Vec::new();
+        let next = self.serialize_subtree(&mut xml_source);
+        self.needs_snapshot.set(false);
+        if self.cached_serialized_data_url.borrow().as_ref() == Some(&next) {
             return;
         }
+        let had_snapshot = self.cached_serialized_data_url.borrow().is_some();
+        self.clear_snapshot();
+        if had_snapshot && let Ok(url) = &next {
+            let window = self.owner_window();
+            window.image_cache().prepare_inline_svg(
+                self.uuid,
+                url.clone(),
+                window.origin().immutable(),
+                xml_source,
+            );
+        }
+        *self.cached_serialized_data_url.borrow_mut() = Some(next);
+    }
 
-        self.inline_computed_svg_styles(cx, &cloned_node);
-        self.inline_svg_viewport_size(cx, &cloned_node);
-        self.process_use_elements(cx, &cloned_node);
-
-        let Ok(xml_source) = cloned_node.xml_serialize(TraversalScope::IncludeNode) else {
-            *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
-            return;
-        };
-
-        let xml_source: String = xml_source.into();
+    fn serialize_subtree(&self, xml_source: &mut Vec<u8>) -> Result<ServoUrl, ()> {
+        // 在 XML 写出期间合并计算样式。连续动画不再为每次采样创建完整的 DOM 副本。
+        xml5ever::serialize::serialize(
+            &mut *xml_source,
+            &crate::dom::servoparser::html::HtmlSerialize::for_svg(self),
+            xml5ever::serialize::SerializeOpts {
+                traversal_scope: TraversalScope::IncludeNode,
+            },
+        )
+        .map_err(|error| error!("无法序列化内联 SVG：{error}"))?;
         let base64_encoded_source = base64::engine::general_purpose::STANDARD.encode(xml_source);
         // Keep each inline `<svg>` on its own image-cache entry. Identical markup serializes to
         // the same data URL, so invalidating one element would evict the shared entry and
         // delete the rasterized image still displayed by other elements.
-        let data_url = format!("data:image/svg+xml;base64,{base64_encoded_source}#{}", self.uuid);
-        match ServoUrl::parse(&data_url) {
-            Ok(url) => *self.cached_serialized_data_url.borrow_mut() = Some(Ok(url)),
-            Err(error) => error!("Unable to parse serialized SVG data url: {error}"),
-        };
+        let data_url = format!(
+            "data:image/svg+xml;base64,{base64_encoded_source}#{}-{}",
+            self.uuid,
+            self.click_generation.get()
+        );
+        ServoUrl::parse(&data_url).map_err(|error| error!("无法解析内联 SVG 数据地址：{error}"))
     }
 
-    /// Inline the computed values of the SVG presentation properties into the cloned
-    /// elements. Inline SVG is rasterized from this serialized subtree alone, where the
-    /// document stylesheets are not available, so without this author CSS rules never
-    /// reach the rendered SVG.
-    fn inline_computed_svg_styles(&self, cx: &mut JSContext, cloned_root: &Node) {
-        use style::properties::{LonghandId, PropertyDeclarationId};
+    /// 仅替换写入绘制快照的属性。普通 XML 序列化和脚本读到的仍是原始值。
+    pub(crate) fn snapshot_attributes(
+        &self,
+        original_element: &Element,
+        mut set: impl FnMut(LocalName, String),
+    ) {
+        use style::computed_values::mix_blend_mode::T as MixBlendMode;
+        use style::properties::{ComputedValues, LonghandId, PropertyDeclarationId};
 
-        // These longhands are derived from SVG presentation attributes by
-        // SVGElement::synthesize_presentational_hints, so their computed values are
-        // authoritative for both attributes and author CSS.
-        const SYNTHESIZED_PROPERTIES: &[(&str, LonghandId)] = &[
-            ("fill", LonghandId::Fill),
-            ("fill-opacity", LonghandId::FillOpacity),
-            ("fill-rule", LonghandId::FillRule),
-            ("stroke", LonghandId::Stroke),
-            ("stroke-width", LonghandId::StrokeWidth),
-            ("stroke-linecap", LonghandId::StrokeLinecap),
-            ("stroke-linejoin", LonghandId::StrokeLinejoin),
-            ("stroke-dasharray", LonghandId::StrokeDasharray),
-            ("stroke-dashoffset", LonghandId::StrokeDashoffset),
-            ("stroke-miterlimit", LonghandId::StrokeMiterlimit),
-            ("stroke-opacity", LonghandId::StrokeOpacity),
-            // Do not inline `display`: SVG descendants are computed as `display: none`
-            // because they are painted as part of the serialized SVG image, not laid out.
-            ("visibility", LonghandId::Visibility),
-            ("opacity", LonghandId::Opacity),
-            ("color", LonghandId::Color),
+        // 副本同样会继承父节点的样式。只写有差异的值或需要覆盖呈现属性的值，
+        // 避免深层动画为每个图元重复构造相同的样式字符串。
+        type InheritedProperty = (LonghandId, fn(&ComputedValues, &ComputedValues) -> bool);
+        const PAINT: &[InheritedProperty] = &[
+            (LonghandId::Fill, ComputedValues::fill_equals),
+            (LonghandId::FillOpacity, ComputedValues::fill_opacity_equals),
+            (LonghandId::FillRule, ComputedValues::fill_rule_equals),
+            (LonghandId::PaintOrder, ComputedValues::paint_order_equals),
+            (LonghandId::Stroke, ComputedValues::stroke_equals),
+            (LonghandId::StrokeWidth, ComputedValues::stroke_width_equals),
+            (
+                LonghandId::StrokeLinecap,
+                ComputedValues::stroke_linecap_equals,
+            ),
+            (
+                LonghandId::StrokeLinejoin,
+                ComputedValues::stroke_linejoin_equals,
+            ),
+            (
+                LonghandId::StrokeDasharray,
+                ComputedValues::stroke_dasharray_equals,
+            ),
+            (
+                LonghandId::StrokeDashoffset,
+                ComputedValues::stroke_dashoffset_equals,
+            ),
+            (
+                LonghandId::StrokeMiterlimit,
+                ComputedValues::stroke_miterlimit_equals,
+            ),
+            (
+                LonghandId::StrokeOpacity,
+                ComputedValues::stroke_opacity_equals,
+            ),
+            (LonghandId::Visibility, ComputedValues::visibility_equals),
+            (LonghandId::Color, ComputedValues::color_equals),
         ];
-        // Typographic attributes are not synthesized from presentation attributes, so
-        // only inline them when the element has no corresponding attribute; otherwise
-        // the initial computed value would override the attribute in the rasterizer.
-        const TYPOGRAPHIC_PROPERTIES: &[(&str, LonghandId)] = &[
-            ("font-family", LonghandId::FontFamily),
-            ("font-size", LonghandId::FontSize),
-            ("font-style", LonghandId::FontStyle),
-            ("font-weight", LonghandId::FontWeight),
-            ("letter-spacing", LonghandId::LetterSpacing),
-            ("word-spacing", LonghandId::WordSpacing),
+        // 排印属性还没有全部映射到 Stylo，保留原有 SVG 属性的优先级。
+        const FONT: &[InheritedProperty] = &[
+            (LonghandId::FontFamily, ComputedValues::font_family_equals),
+            (LonghandId::FontSize, ComputedValues::font_size_equals),
+            (LonghandId::FontStyle, ComputedValues::font_style_equals),
+            (LonghandId::FontWeight, ComputedValues::font_weight_equals),
+            (
+                LonghandId::LetterSpacing,
+                ComputedValues::letter_spacing_equals,
+            ),
+            (LonghandId::WordSpacing, ComputedValues::word_spacing_equals),
         ];
 
-        let original_nodes: Vec<DomRoot<Node>> = self
-            .upcast::<Node>()
-            .traverse_preorder(ShadowIncluding::No)
-            .collect();
-        let cloned_nodes: Vec<DomRoot<Node>> =
-            cloned_root.traverse_preorder(ShadowIncluding::No).collect();
-        for (original_node, cloned_node) in original_nodes.iter().zip(cloned_nodes.iter()) {
-            let Some(original_element) = original_node.downcast::<Element>() else {
-                continue;
-            };
-            let Some(cloned_element) = cloned_node.downcast::<Element>() else {
-                continue;
-            };
-            if original_element.namespace() != &ns!(svg) {
-                continue;
+        let original_node = original_element.upcast::<Node>();
+        let root = original_element == self.upcast::<Element>();
+        if root {
+            self.inline_svg_viewport_size(&mut set);
+        }
+        if self.click_generation.get() != 0
+            && let Some(id) = self.upcast::<Element>().get_id()
+            && let Some(begin) = Self::click_begin(original_element, &id)
+        {
+            set(LocalName::from("begin"), begin);
+        }
+        let Some(style) = original_element.style_without_reflow() else {
+            return;
+        };
+
+        // 外部样式表也能覆盖 rect 的几何属性，usvg 只接收合并后的绘制快照。
+        if original_element.local_name() == &local_name!("rect") {
+            for (name, id) in [
+                (local_name!("width"), LonghandId::Width),
+                (local_name!("height"), LonghandId::Height),
+            ] {
+                let value = style.computed_value_to_string(PropertyDeclarationId::Longhand(id));
+                if value.ends_with("px") || value.ends_with('%') {
+                    set(name, value);
+                }
             }
-            let Some(style) = original_element.style_without_reflow() else {
-                continue;
-            };
-
-            let mut declarations = String::new();
-            for &(name, longhand) in SYNTHESIZED_PROPERTIES {
-                let value =
-                    style.computed_value_to_string(PropertyDeclarationId::Longhand(longhand));
-                let value = if name == "fill" || name == "stroke" {
-                    let Some(value) = Self::localize_svg_paint_url(&value) else {
-                        continue;
-                    };
-                    value
-                } else {
-                    value
+        }
+        let parent = original_node
+            .GetParentElement()
+            .filter(|el| el.namespace() == &ns!(svg) && !root)
+            .and_then(|el| el.style_without_reflow());
+        let mut declarations = String::new();
+        let mut append = |id: LonghandId| {
+            let value = style.computed_value_to_string(PropertyDeclarationId::Longhand(id));
+            let value = if matches!(id, LonghandId::Fill | LonghandId::Stroke) {
+                let Some(value) = Self::localize_svg_paint_url(&value) else {
+                    return;
                 };
-                if value.is_empty() {
-                    continue;
-                }
-                declarations.push_str(name);
+                value
+            } else {
+                value
+            };
+            if !value.is_empty() {
+                declarations.push_str(id.name());
                 declarations.push(':');
                 declarations.push_str(&value);
                 declarations.push(';');
             }
-            for &(name, longhand) in TYPOGRAPHIC_PROPERTIES {
-                if original_element.has_attribute(&LocalName::from(name)) {
-                    continue;
-                }
-                let value =
-                    style.computed_value_to_string(PropertyDeclarationId::Longhand(longhand));
-                if value.is_empty() {
-                    continue;
-                }
-                declarations.push_str(name);
-                declarations.push(':');
-                declarations.push_str(&value);
-                declarations.push(';');
-            }
-            if declarations.is_empty() {
+        };
+        for &(id, equals) in PAINT {
+            if parent.as_ref().is_some_and(|p| equals(&style, p))
+                && !original_element.has_attribute(&LocalName::from(id.name()))
+            {
                 continue;
             }
+            append(id);
+        }
+        for &(id, equals) in FONT {
+            if parent.as_ref().is_some_and(|p| equals(&style, p))
+                || original_element.has_attribute(&LocalName::from(id.name()))
+            {
+                continue;
+            }
+            append(id);
+        }
+        if *style.get_opacity() != 1.0 || original_element.has_attribute(&local_name!("opacity")) {
+            append(LonghandId::Opacity);
+        }
+        if style.get_mix_blend_mode() != &MixBlendMode::Normal {
+            append(LonghandId::MixBlendMode);
+        }
+        // 后代的 CSS 动画可能完全来自外部样式表。根变换由布局处理，
+        // 后代只写入不需要额外参考盒的二维矩阵，避免把百分比当作零。
+        let transforms = &style.get_box().transform;
+        if !root &&
+            !transforms.0.is_empty() &&
+            !style
+                .computed_value_to_string(PropertyDeclarationId::Longhand(LonghandId::Transform))
+                .contains('%') &&
+            let Ok((matrix, false)) = transforms.to_transform_3d_matrix(None)
+        {
+            use style::values::computed::transform::Matrix3D;
+            use style_traits::ToCss;
 
-            let mut style_attr = cloned_element
+            if let Ok(matrix) = Matrix3D::from(matrix).into_2d() {
+                declarations.push_str("transform:");
+                declarations.push_str(&matrix.to_css_string());
+                declarations.push(';');
+            }
+        }
+        if declarations.is_empty() {
+            return;
+        }
+
+        let mut style_attr = if root {
+            self.root_style_for_snapshot()
+        } else {
+            original_element
                 .get_string_attribute(&local_name!("style"))
                 .str()
-                .to_owned();
-            if !style_attr.is_empty() && !style_attr.ends_with(';') {
-                style_attr.push(';');
-            }
-            style_attr.push_str(&declarations);
-            cloned_element.set_attribute(cx, &local_name!("style"), AttrValue::String(style_attr));
+                .to_owned()
+        };
+        if !style_attr.is_empty() && !style_attr.ends_with(';') {
+            style_attr.push(';');
         }
+        style_attr.push_str(&declarations);
+        set(local_name!("style"), style_attr);
     }
 
-    /// Give the serialized root `<svg>` the CSS layout viewport size when the
-    /// computed width/height resolve to an absolute pixel value.
-    ///
-    /// Inline SVG is rasterized from this serialized subtree alone, and the
-    /// rasterizer sizes the standalone SVG image from the root `width`/`height`
-    /// attributes. When those attributes disagree with the used CSS box (icons
-    /// declare `width="20"` but are styled to 14px, or CSS-only sized SVGs have
-    /// no attributes at all), the standalone image is scaled/cropped against a
-    /// stale viewport: icons get drawn at the wrong scale and clipped, or (with
-    /// no viewport at all) usvg falls back to a 100x100 viewport and the layout
-    /// later clips the content away. Write the computed px size onto the cloned
-    /// root so the rasterization viewport matches the laid-out box.
-    fn inline_svg_viewport_size(&self, cx: &mut JSContext, cloned_root: &Node) {
+    /// 根元素的 CSS 变换已应用在布局盒上，栅格化时不能再次缩放或平移。
+    /// 仅从绘制副本的行内声明中移除 transform，保留后代和源 DOM 的变换。
+    fn root_style_for_snapshot(&self) -> String {
+        use style::properties::{LonghandId, PropertyId};
+
+        let element = self.upcast::<Element>();
+        if let Some(block) = element.style_attribute().borrow().as_ref() {
+            let document = self.owner_document();
+            let guard = document.style_shared_author_lock().read();
+            let block = block.read_with(&guard);
+            let property = PropertyId::NonCustom(LonghandId::Transform.into());
+            if let Some(index) = block.first_declaration_to_remove(&property) {
+                let mut copy = block.clone();
+                copy.remove_property(&property, index);
+                let mut serialized = String::new();
+                copy.to_css(&mut serialized).unwrap();
+                return serialized;
+            }
+        }
+        element
+            .get_string_attribute(&local_name!("style"))
+            .str()
+            .to_owned()
+    }
+
+    /// 图片解码器使用根属性确定视口，CSS 指定的绝对像素尺寸需要一并写出。
+    fn inline_svg_viewport_size(&self, set: &mut impl FnMut(LocalName, String)) {
         use style::properties::{LonghandId, PropertyDeclarationId};
 
         let element = self.upcast::<Element>();
-        let Some(cloned_root) = cloned_root.downcast::<Element>() else {
-            return;
-        };
         let Some(style) = element.style_without_reflow() else {
             return;
         };
@@ -268,7 +344,7 @@ impl SVGSVGElement {
             {
                 continue;
             }
-            cloned_root.set_attribute(cx, &local_name, AttrValue::String(value));
+            set(local_name, value);
         }
     }
 
@@ -294,30 +370,19 @@ impl SVGSVGElement {
         Some(format!("url({quote}{}{quote}){suffix}", &url[fragment..]))
     }
 
-    fn process_use_elements(&self, cx: &mut JSContext, root_node: &Node) {
-        for node in root_node.traverse_preorder(ShadowIncluding::No) {
-            if let Some(element) = node.downcast::<Element>() &&
-                element.local_name() == &local_name!("use")
-            {
-                self.process_single_use_element(cx, element, root_node)
-            }
-        }
-    }
-
-    fn process_single_use_element(
+    pub(crate) fn external_use_target(
         &self,
         cx: &mut JSContext,
         use_element: &Element,
-        root_node: &Node,
-    ) {
+    ) -> Option<DomRoot<Element>> {
         let href = use_element.get_string_attribute(&local_name!("href"));
         let Some(id_string) = href.str().strip_prefix("#").map(DOMString::from) else {
-            return;
+            return None;
         };
 
         let document = self.upcast::<Node>().owner_doc();
         let Some(referenced_element) = document.GetElementById(cx, id_string) else {
-            return;
+            return None;
         };
         let referenced_node = referenced_element.upcast::<Node>();
 
@@ -326,7 +391,7 @@ impl SVGSVGElement {
             .inclusive_ancestors_unrooted(cx.no_gc(), ShadowIncluding::No)
             .any(|ancestor| ancestor.is::<SVGSVGElement>())
         {
-            return;
+            return None;
         };
 
         // Don't use this node if it already exists within the same `<svg>` element.
@@ -334,39 +399,63 @@ impl SVGSVGElement {
             .inclusive_ancestors_unrooted(cx.no_gc(), ShadowIncluding::No)
             .any(|ancestor| *ancestor == self.upcast())
         {
-            return;
+            return None;
         };
 
-        let cloned_node = Node::clone(
-            cx,
-            referenced_node,
-            None,
-            CloneChildrenFlag::CloneChildren,
-            None,
-        );
-        let _ = root_node.AppendChild(cx, &cloned_node);
+        Some(referenced_element)
+    }
+
+    // 将引用根元素的点击事件换算为相对时间。只改绘制副本，不改脚本可见的属性。
+    fn click_begin(element: &Element, id: &str) -> Option<String> {
+        if !matches!(
+            &**element.local_name(),
+            "animate" | "animateTransform" | "set"
+        ) {
+            return None;
+        }
+        let begin = element.get_attribute_string_value(&LocalName::from("begin"))?;
+        let mut matched = false;
+        let offsets = begin
+            .split(';')
+            .map(|item| {
+                let item = item.trim();
+                let Some(offset) = item.strip_prefix(id).and_then(|s| s.strip_prefix(".click"))
+                else {
+                    return item;
+                };
+                let offset = offset.trim();
+                if !offset.is_empty() && !offset.starts_with(['+', '-']) {
+                    return item;
+                }
+                matched = true;
+                if offset.is_empty() {
+                    "0s"
+                } else {
+                    offset.trim_start_matches('+').trim()
+                }
+            })
+            .collect::<Vec<_>>();
+        matched.then(|| offsets.join(";"))
     }
 
     pub(crate) fn invalidate_cached_serialized_subtree(&self, no_gc: &NoGC) {
-        self.invalidate_cached_serialized_subtree_and_rasterization_result(no_gc);
+        // 连续的动画回调可能在下一次布局前就更新属性。保留正在解码或栅格化的
+        // 快照，否则每一帧都会在尚未产出像素时被取消。
+        if !self.needs_snapshot.replace(true) {
+            self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
+        }
     }
 
-    fn invalidate_cached_serialized_subtree_and_rasterization_result(&self, no_gc: &NoGC) {
-        let owner_window = self.owner_window();
-        owner_window
+    fn clear_snapshot(&self) {
+        let Some(Ok(url)) = self.cached_serialized_data_url.borrow_mut().take() else {
+            return;
+        };
+        let window = self.owner_window();
+        window.layout_mut().remove_cached_image(&url);
+        window
             .image_cache()
-            .evict_rasterized_image(&self.uuid);
-        if let Some(Ok(url)) = &*self.cached_serialized_data_url.borrow() {
-            owner_window.layout_mut().remove_cached_image(url);
-            owner_window.image_cache().evict_completed_image(
-                url,
-                owner_window.origin().immutable(),
-                &None,
-            );
-        }
-
-        *self.cached_serialized_data_url.borrow_mut() = None;
-        self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
+            .evict_completed_image(&url, window.origin().immutable(), &None);
+        window.image_cache().evict_rasterized_image(&self.uuid);
     }
 
     /// <https://www.w3.org/TR/SVG11/coords.html#ViewBoxAttribute>
@@ -412,6 +501,7 @@ impl<'dom> LayoutDom<'dom, SVGSVGElement> {
         let height = element.get_attr_for_layout(&ns!(), &local_name!("height"));
         let view_box_ratio = self.unsafe_get().viewbox_ratio.get();
         SVGElementData {
+            needs_snapshot: self.unsafe_get().needs_snapshot.get(),
             source: self
                 .unsafe_get()
                 .cached_serialized_data_url
@@ -428,6 +518,28 @@ impl<'dom> LayoutDom<'dom, SVGSVGElement> {
 impl VirtualMethods for SVGSVGElement {
     fn super_type(&self) -> Option<&dyn VirtualMethods> {
         Some(self.upcast::<SVGGraphicsElement>() as &dyn VirtualMethods)
+    }
+
+    fn handle_event(&self, cx: &mut JSContext, event: &Event) {
+        self.super_type().unwrap().handle_event(cx, event);
+        if &*event.type_() != "click" {
+            return;
+        }
+        let Some(id) = self.upcast::<Element>().get_id() else {
+            return;
+        };
+        if self
+            .upcast::<Node>()
+            .traverse_preorder(ShadowIncluding::No)
+            .any(|node| {
+                node.downcast::<Element>()
+                    .is_some_and(|el| Self::click_begin(el, &id).is_some())
+            })
+        {
+            self.click_generation
+                .set(self.click_generation.get().wrapping_add(1));
+            self.invalidate_cached_serialized_subtree(cx.no_gc());
+        }
     }
 
     fn cloning_steps(
@@ -510,7 +622,8 @@ impl VirtualMethods for SVGSVGElement {
             s.unbind_from_tree(cx, context);
         }
 
-        self.invalidate_cached_serialized_subtree_and_rasterization_result(cx.no_gc());
+        self.needs_snapshot.set(false);
+        self.clear_snapshot();
         self.owner_window().image_cache().remove_rasterized_image(&self.uuid);
     }
 }

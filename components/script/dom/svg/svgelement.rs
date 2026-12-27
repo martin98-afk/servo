@@ -11,7 +11,9 @@ use js::rust::HandleObject;
 use script_bindings::str::DOMString;
 use style::attr::AttrValue;
 use style::parser::ParserContext;
-use style::properties::{PropertyDeclaration, longhands};
+use style::properties::{
+    LonghandId, PropertyDeclaration, PropertyId, SourcePropertyDeclaration, longhands,
+};
 use style::stylesheets::{CssRuleType, Origin, UrlExtraData};
 use style::values::generics::NonNegative;
 use style::values::specified;
@@ -118,9 +120,11 @@ impl VirtualMethods for SVGElement {
     fn attribute_affects_presentational_hints(&self, attr: AttrRef<'_>) -> bool {
         matches!(
             attr.local_name(),
-            &local_name!("fill") |
+            &local_name!("color") |
+                &local_name!("fill") |
                 &local_name!("fill-opacity") |
                 &local_name!("fill-rule") |
+                &local_name!("paint-order") |
                 &local_name!("stroke") |
                 &local_name!("stroke-width") |
                 &local_name!("stroke-linecap") |
@@ -268,7 +272,7 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
         let url_data = UrlExtraData(document.url_for_layout().get_arc());
         let parsing_mode =
             ParsingMode::ALLOW_UNITLESS_LENGTH | ParsingMode::ALLOW_ALL_NUMERIC_VALUES;
-        let parser_context = ParserContext::new(
+        let mut parser_context = ParserContext::new(
             Origin::Author,
             &url_data,
             Some(CssRuleType::Style),
@@ -280,141 +284,70 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
             Default::default(),
         );
 
-        self.parse_svg_attribute(
-            &parser_context,
-            "fill",
-            longhands::fill::parse_declared,
-            push,
-        );
-        self.parse_svg_attribute(
-            &parser_context,
-            "fill-opacity",
-            longhands::fill_opacity::parse_declared,
-            push,
-        );
-        self.parse_svg_attribute(
-            &parser_context,
-            "fill-rule",
-            longhands::fill_rule::parse_declared,
-            push,
-        );
+        // 与样式表共用声明解析，保留 var() 直到层叠时才能确定继承值和回退值。
+        let mut parse_attribute = |id: LonghandId| {
+            let Some(value) = element.get_attr_val_for_layout(&ns!(), &LocalName::from(id.name()))
+            else {
+                return;
+            };
+            let mut declarations = SourcePropertyDeclaration::default();
+            let mut parser = cssparser::Parser::new(value);
+            if parser
+                .parse_entirely(|input| {
+                    PropertyDeclaration::parse_into(
+                        &mut declarations,
+                        PropertyId::NonCustom(id.into()),
+                        &mut parser_context,
+                        input,
+                    )
+                })
+                .is_ok()
+            {
+                for declaration in declarations.drain().declarations {
+                    push(declaration);
+                }
+            }
+        };
+        use LonghandId::{
+            Color, Cx, Cy, Display, Fill, FillOpacity, FillRule, Height, Opacity, PaintOrder, R,
+            Rx, Ry, Stroke, StrokeDasharray, StrokeDashoffset, StrokeLinecap, StrokeLinejoin,
+            StrokeMiterlimit, StrokeOpacity, StrokeWidth, Visibility, Width, X, Y,
+        };
+        for property in [
+            Fill,
+            FillOpacity,
+            FillRule,
+            PaintOrder,
+            Stroke,
+            StrokeWidth,
+            StrokeLinecap,
+            StrokeLinejoin,
+            StrokeDasharray,
+            StrokeDashoffset,
+            StrokeMiterlimit,
+            StrokeOpacity,
+            Display,
+            Visibility,
+            Opacity,
+            Color,
+        ] {
+            parse_attribute(property);
+        }
 
-        self.parse_svg_attribute(
-            &parser_context,
-            "stroke",
-            longhands::stroke::parse_declared,
-            push,
-        );
-        self.parse_svg_attribute(
-            &parser_context,
-            "stroke-width",
-            longhands::stroke_width::parse_declared,
-            push,
-        );
-        self.parse_svg_attribute(
-            &parser_context,
-            "stroke-linecap",
-            longhands::stroke_linecap::parse_declared,
-            push,
-        );
-        self.parse_svg_attribute(
-            &parser_context,
-            "stroke-linejoin",
-            longhands::stroke_linejoin::parse_declared,
-            push,
-        );
-        self.parse_svg_attribute(
-            &parser_context,
-            "stroke-dasharray",
-            longhands::stroke_dasharray::parse_declared,
-            push,
-        );
-        self.parse_svg_attribute(
-            &parser_context,
-            "stroke-dashoffset",
-            longhands::stroke_dashoffset::parse_declared,
-            push,
-        );
-        self.parse_svg_attribute(
-            &parser_context,
-            "stroke-miterlimit",
-            longhands::stroke_miterlimit::parse_declared,
-            push,
-        );
-        self.parse_svg_attribute(
-            &parser_context,
-            "stroke-opacity",
-            longhands::stroke_opacity::parse_declared,
-            push,
-        );
-        self.parse_svg_attribute(
-            &parser_context,
-            "display",
-            longhands::display::parse_declared,
-            push,
-        );
-        self.parse_svg_attribute(
-            &parser_context,
-            "visibility",
-            longhands::visibility::parse_declared,
-            push,
-        );
-        self.parse_svg_attribute(
-            &parser_context,
-            "opacity",
-            longhands::opacity::parse_declared,
-            push,
-        );
-
-        // Parse geometry attributes based on element type
-        // <circle>: https://svgwg.org/svg2-draft/shapes.html#CircleElement
-        if element.downcast::<SVGCircleElement>().is_some() {
-            self.parse_svg_attribute(&parser_context, "cx", longhands::cx::parse_declared, push);
-            self.parse_svg_attribute(&parser_context, "cy", longhands::cy::parse_declared, push);
-            self.parse_svg_attribute(&parser_context, "r", longhands::r::parse_declared, push);
-        }
-        // <ellipse>: https://svgwg.org/svg2-draft/shapes.html#EllipseElement
-        if element.downcast::<SVGEllipseElement>().is_some() {
-            self.parse_svg_attribute(&parser_context, "cx", longhands::cx::parse_declared, push);
-            self.parse_svg_attribute(&parser_context, "cy", longhands::cy::parse_declared, push);
-            self.parse_svg_attribute(&parser_context, "rx", longhands::rx::parse_declared, push);
-            self.parse_svg_attribute(&parser_context, "ry", longhands::ry::parse_declared, push);
-        }
-        // <rect>: https://svgwg.org/svg2-draft/shapes.html#RectElement
-        if element.downcast::<SVGRectElement>().is_some() {
-            self.parse_svg_attribute(&parser_context, "x", longhands::x::parse_declared, push);
-            self.parse_svg_attribute(&parser_context, "y", longhands::y::parse_declared, push);
-            self.parse_svg_attribute(
-                &parser_context,
-                "width",
-                longhands::width::parse_declared,
-                push,
-            );
-            self.parse_svg_attribute(
-                &parser_context,
-                "height",
-                longhands::height::parse_declared,
-                push,
-            );
-            self.parse_svg_attribute(&parser_context, "rx", longhands::rx::parse_declared, push);
-            self.parse_svg_attribute(&parser_context, "ry", longhands::ry::parse_declared, push);
-        }
-        // <image>: https://svgwg.org/svg2-draft/embedded.html#ImageElement
-        if element.downcast::<SVGImageElement>().is_some() {
-            self.parse_svg_attribute(&parser_context, "x", longhands::x::parse_declared, push);
-            self.parse_svg_attribute(&parser_context, "y", longhands::y::parse_declared, push);
-            self.parse_svg_attribute(
-                &parser_context,
-                "width",
-                longhands::width::parse_declared,
-                push,
-            );
-            self.parse_svg_attribute(
-                &parser_context,
-                "height",
-                longhands::height::parse_declared,
-                push,
-            );
+        // 仅为适用的形状解析几何属性，避免把同名的普通属性当作 CSS。
+        let geometry: &[LonghandId] = if element.is::<SVGCircleElement>() {
+            &[Cx, Cy, R]
+        } else if element.is::<SVGEllipseElement>() {
+            &[Cx, Cy, Rx, Ry]
+        } else if element.is::<SVGRectElement>() {
+            &[X, Y, Width, Height, Rx, Ry]
+        } else if element.is::<SVGImageElement>() {
+            &[X, Y, Width, Height]
+        } else {
+            &[]
+        };
+        for &property in geometry {
+            parse_attribute(property);
         }
         // <path>: https://svgwg.org/svg2-draft/paths.html#PathElement
         if element.downcast::<SVGPathElement>().is_some() {
@@ -438,29 +371,6 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
                         push(property);
                     }
                 }
-            }
-        }
-    }
-
-    fn parse_svg_attribute<F>(
-        self,
-        parser_context: &ParserContext,
-        attr_name: &str,
-        parse: F,
-        push: &mut impl FnMut(PropertyDeclaration),
-    ) where
-        F: for<'i> FnOnce(
-            &ParserContext,
-            &mut cssparser::Parser<'i>,
-        ) -> Result<PropertyDeclaration, style_traits::ParseError>,
-    {
-        let element = self.upcast::<Element>();
-        if let Some(value) = element.get_attr_val_for_layout(&ns!(), &LocalName::from(attr_name)) {
-            let mut parser = cssparser::Parser::new(value);
-            if let Ok(property) =
-                parser.parse_entirely(|parse_input| parse(parser_context, parse_input))
-            {
-                push(property);
             }
         }
     }

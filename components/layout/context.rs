@@ -9,8 +9,8 @@ use embedder_traits::UntrustedNodeAddress;
 use euclid::Size2D;
 use fonts::FontContext;
 use layout_api::{
-    AnimatingImages, IFrameSizes, LayoutImageDestination, LayoutNode, PendingImage,
-    PendingImageState, PendingRasterizationImage,
+    AnimatingImages, IFrameSizes, LayoutImageDestination, PendingImage, PendingImageState,
+    PendingRasterizationImage,
 };
 use net_traits::image_cache::{
     Image as CachedImage, ImageCache, ImageCacheResult, ImageOrMetadataAvailable, PendingImageId,
@@ -19,7 +19,6 @@ use net_traits::image_cache::{
 use net_traits::request::InternalRequest;
 use parking_lot::{Mutex, RwLock};
 use pixels::RasterImage;
-use script::layout_dom::ServoLayoutNode;
 use servo_base::id::PainterId;
 use servo_url::{ImmutableOrigin, ServoUrl};
 use style::context::SharedStyleContext;
@@ -263,17 +262,18 @@ impl ImageResolver {
         size: DeviceIntSize,
         node: OpaqueNode,
         svg_id: Option<Uuid>,
+        needs_snapshot: bool,
     ) -> Option<RasterImage> {
-        let fallback = || {
-            svg_id.and_then(|svg_id| {
-                self.image_cache
-                    .fallback_rasterized_vector_image(&svg_id)
-            })
-        };
-        match self
+        let fallback =
+            || svg_id.and_then(|svg_id| self.image_cache.fallback_rasterized_vector_image(&svg_id));
+        let result = self
             .image_cache
-            .rasterize_vector_image(image_id, size, svg_id)
-        {
+            .rasterize_vector_image(image_id, size, svg_id);
+        // 等到当前版本有了结果再换帧。失败也要允许下一版继续，等待期间显示旧帧。
+        if needs_snapshot && !matches!(result, RasterizationResult::PendingRasterization) {
+            self.queue_svg_element_for_serialization(node);
+        }
+        match result {
             RasterizationResult::Image(raster_image) => Some(raster_image),
             RasterizationResult::PendingRasterization => {
                 self.pending_rasterization_images
@@ -303,16 +303,16 @@ impl ImageResolver {
         match image {
             CachedImage::Raster(raster_image) => raster_image.id,
             CachedImage::Vector(vector_image) => node.and_then(|node| {
-                self.rasterize_vector_image(vector_image.id, size, node, vector_image.svg_id)
+                self.rasterize_vector_image(vector_image.id, size, node, vector_image.svg_id, false)
                     .and_then(|rasterized_image| rasterized_image.id)
             }),
         }
     }
 
-    pub(crate) fn queue_svg_element_for_serialization(&self, element: ServoLayoutNode<'_>) {
+    pub(crate) fn queue_svg_element_for_serialization(&self, element: OpaqueNode) {
         self.pending_svg_elements_for_serialization
             .lock()
-            .push(element.opaque().into())
+            .push(element.into())
     }
 
     pub(crate) fn resolve_image<'a>(

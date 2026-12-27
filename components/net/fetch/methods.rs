@@ -1275,6 +1275,36 @@ pub fn should_request_be_blocked_due_to_a_bad_port(url: &ServoUrl) -> bool {
     false
 }
 
+/// HTTPS 页面中的沙箱可能有不透明源。仅处理此客户端已持有令牌的本地
+/// Blob 读取。实际文件仍由文件管理器核对创建源和令牌，不能凭 "null" 判断同源。
+fn is_local_sandbox_blob(request: &Request, url: &ServoUrl) -> bool {
+    if url.scheme() != "blob"
+        || request.method != Method::GET
+        || !matches!(
+            request.destination,
+            Destination::None | Destination::Image | Destination::Script | Destination::Worker
+        )
+    {
+        return false;
+    }
+    let ([claimed], Some(client), Origin::Origin(origin @ ImmutableOrigin::Opaque(_))) = (
+        request.url_list.as_slice(),
+        &request.client,
+        &request.origin,
+    ) else {
+        return false;
+    };
+    let Some(token) = claimed.token() else {
+        return false;
+    };
+    client.is_nested_browsing_context
+        && matches!(&client.origin, Origin::Origin(client_origin) if client_origin == origin)
+        && token.origin == *origin
+        && claimed.url() == *url
+        && url.query().is_none()
+        && url.path() == format!("null/{}", token.file_id)
+}
+
 /// <https://w3c.github.io/webappsec-mixed-content/#should-block-fetch>
 pub fn should_request_be_blocked_as_mixed_content(
     request: &Request,
@@ -1290,7 +1320,10 @@ pub fn should_request_be_blocked_as_mixed_content(
     }
 
     // 1.2. request’s URL is a potentially trustworthy URL.
-    if is_url_potentially_trustworthy(protocol_registry, &request.current_url()) {
+    let url = request.current_url();
+    if is_url_potentially_trustworthy(protocol_registry, &url)
+        || is_local_sandbox_blob(request, &url)
+    {
         return false;
     }
 
@@ -1325,7 +1358,10 @@ pub fn should_response_be_blocked_as_mixed_content(
     if response
         .actual_response()
         .url()
-        .is_some_and(|response_url| is_url_potentially_trustworthy(protocol_registry, response_url))
+        .is_some_and(|response_url| {
+            is_url_potentially_trustworthy(protocol_registry, response_url)
+                || is_local_sandbox_blob(request, response_url)
+        })
     {
         return false;
     }

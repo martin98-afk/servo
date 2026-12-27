@@ -80,6 +80,13 @@ impl<'a> BackgroundPainter<'a> {
         }
     }
 
+    pub(super) fn clips_text(&self, layer_index: usize) -> bool {
+        matches!(
+            get_cyclic(&self.style.get_background().background_clip.0, layer_index),
+            Clip::Text
+        )
+    }
+
     fn clip(
         &self,
         fragment_builder: &'a super::BuilderForBoxFragment,
@@ -87,19 +94,22 @@ impl<'a> BackgroundPainter<'a> {
         state: &TraversalState,
         layer_index: usize,
     ) -> Option<ClipChainId> {
-        if self.painting_area_override.is_some() {
-            return None;
-        }
-
-        if self.positioning_area_override.is_some() {
-            return fragment_builder.border_edge_clip(builder, state, false);
-        }
-
         // The 'backgound-clip' property maps directly to `clip_rect` in `CommonItemProperties`:
         let background = self.style.get_background();
         let force_clip_creation = get_cyclic(&background.background_attachment.0, layer_index) ==
             &BackgroundAttachment::Fixed;
         match get_cyclic(&background.background_clip.0, layer_index) {
+            // 表格行的背景按行定位、按单元格绘制。覆盖区域不能绕过文字蒙版，
+            // 否则隔离层会引用没有定义的裁剪链。根画布的背景也遵守这一顺序。
+            Clip::Text => Some(super::text_mask::background(
+                fragment_builder,
+                builder,
+                state,
+            )),
+            _ if self.painting_area_override.is_some() => None,
+            _ if self.positioning_area_override.is_some() => {
+                fragment_builder.border_edge_clip(builder, state, false)
+            },
             Clip::ContentBox => {
                 fragment_builder.content_edge_clip(builder, state, force_clip_creation)
             },
@@ -109,7 +119,7 @@ impl<'a> BackgroundPainter<'a> {
             Clip::BorderBox => {
                 fragment_builder.border_edge_clip(builder, state, force_clip_creation)
             },
-            Clip::BorderArea | Clip::Text | Clip::BorderAreaText => {
+            Clip::BorderArea | Clip::BorderAreaText => {
                 unreachable!("Should be disabled behind a pref")
             },
         }

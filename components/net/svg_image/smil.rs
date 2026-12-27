@@ -184,14 +184,16 @@ pub(super) fn collect(doc: &Document<'_>) -> FxHashMap<NodeId, Tracks> {
         if count == 1 || mode == "discrete" {
             frames.push((1.0, frames[count - 1].1.clone()));
         }
-        result.entry(target.id()).or_default().insert(
-            name.to_owned(),
-            Track {
+        result
+            .entry(target.id())
+            .or_default()
+            .entry(name.to_owned())
+            .or_default()
+            .push(Track {
                 timing,
                 frames,
                 splines,
-            },
-        );
+            });
     }
     result
 }

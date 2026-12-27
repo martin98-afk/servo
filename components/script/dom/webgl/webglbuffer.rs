@@ -5,14 +5,16 @@
 // https://www.khronos.org/registry/webgl/specs/latest/1.0/webgl.idl
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
+use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{DomObject, reflect_weak_referenceable_dom_object};
 use script_bindings::weakref::WeakRef;
 use servo_base::generic_channel;
 use servo_canvas_traits::webgl::{
-    WebGLBufferId, WebGLCommand, WebGLError, WebGLResult, webgl_channel,
+    WebGLBufferId, WebGLCommand, WebGLError, WebGLResult, WebGLVersion, webgl_channel,
 };
 
 use crate::dom::bindings::codegen::Bindings::WebGL2RenderingContextBinding::WebGL2RenderingContextConstants;
@@ -110,12 +112,20 @@ impl Drop for DroppableWebGLBuffer {
     }
 }
 
+#[derive(MallocSizeOf)]
+struct ElementIndices(#[conditional_malloc_size_of] Arc<Vec<u8>>);
+
 #[dom_struct]
 pub(crate) struct WebGLBuffer {
     webgl_object: WebGLObject,
     /// The target to which this buffer was bound the first time
     target: Cell<Option<u32>>,
     capacity: Cell<usize>,
+    // WebGL 1 索引只由脚本写入。与上传命令共享数据，局部更新时才按需复制。
+    #[no_trace]
+    indices: DomRefCell<Option<ElementIndices>>,
+    // 相同网格逐帧重绘只需扫描一次，任何上传都会清除上次的范围。
+    index_range: Cell<Option<(usize, usize, usize, u32)>>,
     /// <https://www.khronos.org/registry/OpenGL-Refpages/es2.0/xhtml/glGetBufferParameteriv.xml>
     usage: Cell<u32>,
     droppable: DroppableWebGLBuffer,
@@ -127,6 +137,8 @@ impl WebGLBuffer {
             webgl_object: WebGLObject::new_inherited(context),
             target: Default::default(),
             capacity: Default::default(),
+            indices: Default::default(),
+            index_range: Default::default(),
             usage: Cell::new(WebGLRenderingContextConstants::STATIC_DRAW),
             droppable: DroppableWebGLBuffer::new(
                 id,
@@ -195,18 +207,27 @@ impl WebGLBuffer {
         usage: u32,
     ) -> WebGLResult<()> {
         match usage {
-            WebGLRenderingContextConstants::STREAM_DRAW |
-            WebGLRenderingContextConstants::STATIC_DRAW |
-            WebGLRenderingContextConstants::DYNAMIC_DRAW |
-            WebGL2RenderingContextConstants::STATIC_READ |
-            WebGL2RenderingContextConstants::DYNAMIC_READ |
-            WebGL2RenderingContextConstants::STREAM_READ |
-            WebGL2RenderingContextConstants::STATIC_COPY |
-            WebGL2RenderingContextConstants::DYNAMIC_COPY |
-            WebGL2RenderingContextConstants::STREAM_COPY => (),
+            WebGLRenderingContextConstants::STREAM_DRAW
+            | WebGLRenderingContextConstants::STATIC_DRAW
+            | WebGLRenderingContextConstants::DYNAMIC_DRAW
+            | WebGL2RenderingContextConstants::STATIC_READ
+            | WebGL2RenderingContextConstants::DYNAMIC_READ
+            | WebGL2RenderingContextConstants::STREAM_READ
+            | WebGL2RenderingContextConstants::STATIC_COPY
+            | WebGL2RenderingContextConstants::DYNAMIC_COPY
+            | WebGL2RenderingContextConstants::STREAM_COPY => (),
             _ => return Err(WebGLError::InvalidEnum),
         }
 
+        if target == WebGLRenderingContextConstants::ELEMENT_ARRAY_BUFFER
+            && self
+                .webgl_object
+                .context()
+                .is_some_and(|context| context.webgl_version() == WebGLVersion::WebGL1)
+        {
+            *self.indices.borrow_mut() = Some(ElementIndices(buffer.clone().into_arc_vec()));
+            self.index_range.set(None);
+        }
         self.capacity.set(buffer.len());
         self.reflector()
             .update_memory_size(self, self.capacity.get());
@@ -216,6 +237,55 @@ impl WebGLBuffer {
             .send_command(WebGLCommand::BufferData(target, receiver, usage));
         sender.send(buffer).unwrap();
         Ok(())
+    }
+
+    pub(crate) fn update_indices(&self, offset: usize, bytes: &[u8]) {
+        if let Some(indices) = self.indices.borrow_mut().as_mut() {
+            // 调用方已按缓冲区容量检查偏移和长度。
+            Arc::make_mut(&mut indices.0)[offset..offset + bytes.len()].copy_from_slice(bytes);
+            self.index_range.set(None);
+        }
+    }
+
+    /// 检查 WebGL 1 的顶点读取范围，避免原生 GL 驱动访问超出缓冲区的顶点。
+    pub(crate) fn required_vertices(
+        &self,
+        start: usize,
+        count: usize,
+        width: usize,
+    ) -> WebGLResult<u32> {
+        if let Some((offset, n, size, required)) = self.index_range.get()
+            && (offset, n, size) == (start, count, width)
+        {
+            return Ok(required);
+        }
+        let invalid = WebGLError::InvalidOperation;
+        let end = count
+            .checked_mul(width)
+            .and_then(|len| start.checked_add(len))
+            .ok_or(invalid)?;
+        let indices = self.indices.borrow();
+        let data = indices
+            .as_ref()
+            .and_then(|data| data.0.get(start..end))
+            .ok_or(invalid)?;
+        let maximum = match width {
+            1 => data.iter().copied().max().map(u32::from),
+            2 => data
+                .chunks_exact(2)
+                .map(|p| u32::from(u16::from_ne_bytes([p[0], p[1]])))
+                .max(),
+            4 => data
+                .chunks_exact(4)
+                .map(|p| u32::from_ne_bytes([p[0], p[1], p[2], p[3]]))
+                .max(),
+            _ => return Err(invalid),
+        };
+        let required = maximum
+            .map_or(Some(0), |n| n.checked_add(1))
+            .ok_or(invalid)?;
+        self.index_range.set(Some((start, count, width, required)));
+        Ok(required)
     }
 
     pub(crate) fn capacity(&self) -> usize {

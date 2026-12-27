@@ -42,6 +42,7 @@ impl Default for ClipId {
 pub(crate) struct Clip {
     pub id: ClipId,
     pub radii: BorderRadius,
+    pub(super) path: Option<Box<super::shape_mask::ShapeMask>>,
     pub rect: LayoutRect,
     pub parent_scroll_node_id: ScrollTreeNodeId,
     pub parent_clip_id: ClipId,
@@ -68,6 +69,7 @@ impl StackingContextTreeClipStore {
         let id = ClipId(self.0.len());
         self.0.push(Clip {
             id,
+            path: None,
             radii,
             rect,
             parent_scroll_node_id,
@@ -107,7 +109,17 @@ impl StackingContextTreeClipStore {
                         parent_scroll_node_id,
                         parent_clip_chain_id,
                     ),
-                BasicShape::Polygon(_) | BasicShape::PathOrShape(_) => None,
+                BasicShape::Polygon(_) | BasicShape::PathOrShape(_) => {
+                    let path = super::shape_mask::ShapeMask::resolve(shape, layout_rect)?;
+                    let id = self.add(
+                        BorderRadius::zero(),
+                        path.bounds(),
+                        parent_scroll_node_id,
+                        parent_clip_chain_id,
+                    );
+                    self.0[id.0].path = Some(Box::new(path));
+                    Some(id)
+                },
             }
         } else {
             Some(self.add(

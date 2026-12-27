@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+#[cfg(feature = "webgpu")]
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use embedder_traits::{AnimationState, FocusSequenceNumber};
@@ -18,6 +20,8 @@ use servo_constellation_traits::{LoadData, ServiceWorkerManagerFactory};
 use servo_url::ServoUrl;
 
 use crate::Constellation;
+#[cfg(feature = "webgpu")]
+use crate::constellation::BrowsingContextGroup;
 use crate::event_loop::EventLoop;
 
 /// A `Pipeline` is the constellation's view of a `Window`. Each pipeline has an event loop
@@ -25,6 +29,10 @@ use crate::event_loop::EventLoop;
 pub struct Pipeline {
     /// The ID of the pipeline.
     pub id: PipelineId,
+
+    /// 关闭视图时脚本仍可能提交最后一帧。保留组直到脚本确认管线退出。
+    #[cfg(feature = "webgpu")]
+    pub(crate) webgpu_group: Option<Rc<RefCell<BrowsingContextGroup>>>,
 
     /// The ID of the browsing context that contains this Pipeline.
     pub browsing_context_id: BrowsingContextId,
@@ -126,6 +134,8 @@ impl Pipeline {
     ) -> Self {
         let pipeline = Self {
             id,
+            #[cfg(feature = "webgpu")]
+            webgpu_group: None,
             browsing_context_id,
             webview_id,
             opener,

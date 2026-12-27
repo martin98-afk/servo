@@ -198,6 +198,26 @@ pub trait ImageCache: Sync + Send {
     /// 用本次绘制实际引用的纹理更新 SVG 动画集合。
     fn set_displayed_images(&self, keys: &[ImageKey], now: f64);
 
+    /// 有上一帧时提前解码本地生成的内联 SVG。未采用此优化的实现仍走布局请求。
+    fn prepare_inline_svg(
+        &self,
+        _svg_id: Uuid,
+        _url: ServoUrl,
+        _origin: &ImmutableOrigin,
+        _xml: Vec<u8>,
+    ) {
+    }
+
+    /// 布局期间按需生成字形或图形裁剪蒙版。已存在的轮廓可跨帧复用，颜色由合成阶段提供。
+    fn layout_mask(
+        &self,
+        _id: u64,
+        _size: DeviceIntSize,
+        _rasterize: &mut dyn FnMut() -> Option<Vec<u8>>,
+    ) -> Option<ImageKey> {
+        None
+    }
+
     /// 按文档时间（秒）采样，返回是否需要继续刷新。
     fn advance_svg_animations(&self, now: f64) -> bool;
     fn has_svg_animations(&self) -> bool;

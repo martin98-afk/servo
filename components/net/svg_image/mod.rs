@@ -5,18 +5,61 @@
 //! 外部 SVG 图片的声明式样式与动画。只把当前帧的属性交给 usvg，
 //! 不建立脚本环境，不启用外部资源加载，也不缓存整段动画的位图。
 
+mod background;
 mod css;
+mod noise;
+mod raster;
+mod scene;
 mod smil;
 mod timeline;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use malloc_size_of_derive::MallocSizeOf;
 use resvg::usvg::roxmltree::{Document, Node};
+use resvg::{tiny_skia, usvg};
 
 use self::timeline::Track;
 
-type Tracks = BTreeMap<String, Track>;
+// 同一个图片缓存只保留一个大图层，噪声和投影共用容量上限。
+#[derive(Clone, MallocSizeOf)]
+pub(crate) enum RetainedLayer {
+    Noise(#[conditional_malloc_size_of] Arc<noise::NoiseLayer>),
+    Background(#[conditional_malloc_size_of] Arc<background::Background>),
+}
+
+pub(crate) fn render_frame(
+    tree: &usvg::Tree,
+    transform: tiny_skia::Transform,
+    target: &mut tiny_skia::Pixmap,
+    retain: bool,
+    previous: Option<RetainedLayer>,
+) -> Option<RetainedLayer> {
+    if retain {
+        let old_noise = match &previous {
+            Some(RetainedLayer::Noise(layer)) => Some(layer),
+            _ => None,
+        };
+        if let Some(layer) = noise::render(tree, transform, target, old_noise) {
+            return Some(RetainedLayer::Noise(layer));
+        }
+    }
+    if raster::render_blurred_layers(tree, transform, target) {
+        return None;
+    }
+    let mut background = match previous {
+        Some(RetainedLayer::Background(layer)) => Some(layer),
+        _ => None,
+    };
+    if scene::render(tree, transform, target, retain.then_some(&mut background)).is_some() {
+        return background.map(RetainedLayer::Background);
+    }
+    resvg::render(tree, transform, &mut target.as_mut());
+    None
+}
+
+type Tracks = BTreeMap<String, Vec<Track>>;
 
 fn geometry(name: &str) -> bool {
     matches!(
@@ -66,7 +109,7 @@ fn is_property(name: &str) -> bool {
 struct Slot {
     offset: usize,
     base: String,
-    track: Track,
+    tracks: Vec<Track>,
     transform: bool,
 }
 
@@ -90,7 +133,28 @@ fn escape(xml: &mut String, value: &str) {
 
 fn write_value(xml: &mut String, value: &str, transform: bool) {
     if transform {
-        escape(xml, &value.replace("px", "").replace("deg", ""));
+        // SVG 属性只接受二维 translate/scale。保留函数顺序，单轴缩放另一轴应为 1。
+        let clean = value.replace("px", "").replace("deg", "");
+        if !clean.contains(['X', 'Y', 'x', 'y']) {
+            return escape(xml, &clean);
+        }
+        static AXIS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(?i)\b(translate|scale)([xy])\(\s*([+0-9.e-]+)\s*\)").unwrap()
+        });
+        let normalized = AXIS.replace_all(&clean, |args: &regex::Captures<'_>| {
+            let (name, identity) = if args[1].eq_ignore_ascii_case("scale") {
+                ("scale", "1")
+            } else {
+                ("translate", "0")
+            };
+            let n = &args[3];
+            if args[2].eq_ignore_ascii_case("x") {
+                format!("{name}({n} {identity})")
+            } else {
+                format!("{name}({identity} {n})")
+            }
+        });
+        escape(xml, &normalized);
     } else {
         escape(xml, value);
     }
@@ -106,22 +170,89 @@ fn default_value(name: &str) -> &'static str {
     }
 }
 
+// usvg 解码时已将 viewBox 映射到根元素的固有尺寸。CSS 百分比布局可能
+// 得到不同纵横比的视口，需要抵消上一次对齐，再映射到实际的绘制尺寸。
+#[derive(Clone, Copy, Default, MallocSizeOf)]
+pub(crate) struct Viewport {
+    width: f32,
+    height: f32,
+    x: f32,
+    y: f32,
+    slice: bool,
+}
+
+impl Viewport {
+    fn parse(root: Node) -> Option<Self> {
+        use svgtypes::{Align, AspectRatio, ViewBox};
+
+        let view = root.attribute("viewBox")?.parse::<ViewBox>().ok()?;
+        let aspect = root
+            .attribute("preserveAspectRatio")
+            .and_then(|s| s.parse::<AspectRatio>().ok())
+            .unwrap_or_default();
+        let (x, y) = match aspect.align {
+            Align::None => return None,
+            Align::XMinYMin => (0., 0.),
+            Align::XMidYMin => (0.5, 0.),
+            Align::XMaxYMin => (1., 0.),
+            Align::XMinYMid => (0., 0.5),
+            Align::XMidYMid => (0.5, 0.5),
+            Align::XMaxYMid => (1., 0.5),
+            Align::XMinYMax => (0., 1.),
+            Align::XMidYMax => (0.5, 1.),
+            Align::XMaxYMax => (1., 1.),
+        };
+        Some(Self {
+            width: view.w as f32,
+            height: view.h as f32,
+            x,
+            y,
+            slice: aspect.slice,
+        })
+    }
+
+    pub(crate) fn transform(
+        self,
+        size: tiny_skia::Size,
+        width: u32,
+        height: u32,
+    ) -> tiny_skia::Transform {
+        let (w, h) = (width as f32, height as f32);
+        if self.width > 0. && self.height > 0. {
+            let fit = |w: f32, h: f32| {
+                let (sx, sy) = (w / self.width, h / self.height);
+                if self.slice { sx.max(sy) } else { sx.min(sy) }
+            };
+            let scale = fit(w, h) / fit(size.width(), size.height());
+            if scale.is_finite() && scale > 0. {
+                return tiny_skia::Transform::from_scale(scale, scale).post_translate(
+                    (w - size.width() * scale) * self.x,
+                    (h - size.height() * scale) * self.y,
+                );
+            }
+        }
+        tiny_skia::Transform::from_scale(w / size.width(), h / size.height())
+    }
+}
+
 impl SvgProgram {
-    pub fn compile(bytes: &[u8]) -> Option<Self> {
+    pub fn compile(bytes: &[u8], viewport: &mut Viewport) -> Option<Self> {
         let source = std::str::from_utf8(bytes).ok()?;
-        if source.len() > 4 * 1024 * 1024 ||
-            ![
-                "<animate",
-                "<set ",
-                "animation",
-                "var(",
-                "<style",
-                "style=",
-                "font-family",
-            ]
-            .iter()
-            .any(|p| source.contains(p))
-        {
+        if source.len() > 4 * 1024 * 1024 {
+            return None;
+        }
+        let needs_program = [
+            "<animate",
+            "<set ",
+            "animation",
+            "var(",
+            "<style",
+            "style=",
+            "font-family",
+        ]
+        .iter()
+        .any(|p| source.contains(p));
+        if !needs_program && !source.contains("viewBox") {
             return None;
         }
         let doc = Document::parse_with_options(
@@ -132,6 +263,10 @@ impl SvgProgram {
             },
         )
         .ok()?;
+        *viewport = Viewport::parse(doc.root_element()).unwrap_or_default();
+        if !needs_program {
+            return None;
+        }
         let sheet = css::Sheet::parse(
             doc.descendants()
                 .filter(|n| {
@@ -240,12 +375,16 @@ impl SvgProgram {
                 program.xml.push(' ');
                 program.xml.push_str(&name);
                 program.xml.push_str("=\"");
-                if let Some(track) = track {
-                    program.end = program.end.max(track.timing.end());
+                if let Some(mut tracks) = track {
+                    // 同一属性可以依次播放多段动画。开始时间相同时，靠后的声明优先。
+                    tracks.sort_by(|a, b| a.timing.begin.total_cmp(&b.timing.begin));
+                    for track in &tracks {
+                        program.end = program.end.max(track.timing.end());
+                    }
                     program.slots.push(Slot {
                         offset: program.xml.len(),
                         base,
-                        track,
+                        tracks,
                         transform: name == "transform",
                     });
                 } else {
@@ -279,7 +418,12 @@ impl SvgProgram {
         for slot in &self.slots {
             result.push_str(&self.xml[cursor..slot.offset]);
             cursor = slot.offset;
-            let value = slot.track.sample(seconds, &slot.base);
+            let value = slot
+                .tracks
+                .iter()
+                .rev()
+                .find_map(|track| track.sample(seconds, &slot.base))
+                .unwrap_or_else(|| slot.base.clone());
             write_value(&mut result, &value, slot.transform);
         }
         result.push_str(&self.xml[cursor..]);

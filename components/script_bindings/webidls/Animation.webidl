@@ -15,6 +15,7 @@ interface Animation : EventTarget {
   [Throws] attribute double?                  currentTime;
            attribute double                   playbackRate;
   readonly attribute AnimationPlayState       playState;
+  readonly attribute Promise<Animation>       finished;
   [Throws] undefined cancel();
   [Throws] undefined finish();
   [Throws] undefined play();

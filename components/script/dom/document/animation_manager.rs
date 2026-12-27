@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use cssparser::ToCss;
 use embedder_traits::{AnimationState as AnimationsPresentState, UntrustedNodeAddress};
-use js::context::NoGC;
+use js::context::{JSContext, NoGC};
 use layout_api::AnimatingImages;
 use libc::c_void;
 use paint_api::ImageUpdate;
@@ -35,6 +35,7 @@ use stylo_atoms::Atom;
 use timers::TimerId;
 
 use crate::dom::NodeFlags;
+use crate::dom::animation::Animation as WebAnimation;
 use crate::dom::animationevent::AnimationEvent;
 use crate::dom::bindings::codegen::Bindings::AnimationEventBinding::AnimationEventInit;
 use crate::dom::bindings::codegen::Bindings::EventBinding::EventInit;
@@ -44,8 +45,13 @@ use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::trace::NoTrace;
+use crate::dom::documenttimeline::DocumentTimeline;
+use crate::dom::element::Element;
 use crate::dom::event::Event;
+use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::{Node, NodeDamage, NodeTraits, from_untrusted_node_address};
+use crate::dom::svg::svgelement::SVGElement;
+use crate::dom::svg::svgsvgelement::SVGSVGElement;
 use crate::dom::transitionevent::TransitionEvent;
 use crate::dom::window::Window;
 use crate::event_loop::script_thread::with_script_thread;
@@ -66,6 +72,9 @@ pub(crate) struct AnimationManager {
 
     /// Whether or not we have animations that are running.
     has_running_animations: Cell<bool>,
+
+    /// 只保留等待有限动画结束的脚本对象，暂停或取消后在下一帧移除。
+    watched_animations: DomRefCell<Vec<Dom<WebAnimation>>>,
 
     /// A map of nodes with in-progress CSS transitions or pending events.
     rooted_animation_nodes: DomRefCell<FxHashMap<NoTrace<OpaqueNode>, Dom<Node>>>,
@@ -95,6 +104,7 @@ impl AnimationManager {
             sets: Default::default(),
             animating_images: Default::default(),
             has_running_animations: Cell::new(false),
+            watched_animations: Default::default(),
             rooted_animation_nodes: Default::default(),
             rooted_image_nodes: Default::default(),
             pending_events: Default::default(),
@@ -118,6 +128,7 @@ impl AnimationManager {
         self.rooted_animation_nodes.borrow_mut().clear();
         self.rooted_image_nodes.borrow_mut().clear();
         self.pending_events.borrow_mut().clear();
+        self.watched_animations.borrow_mut().clear();
     }
 
     // Mark all animations dirty, if they haven't been marked dirty since the
@@ -141,6 +152,11 @@ impl AnimationManager {
             .filter_map(|key| rooted_nodes.get(&NoTrace(key.node)))
         {
             node.dirty(no_gc, NodeDamage::Style);
+            // CSS 动画不会修改 DOM 属性。SVG 子元素由根节点的位图绘制，
+            // 仅刷新子元素样式不能让新的变换和透明度进入下一张位图。
+            if node.is::<SVGElement>() {
+                node.invalidate_svg_serialization_caches(no_gc);
+            }
         }
 
         true
@@ -200,6 +216,30 @@ impl AnimationManager {
             .remove(&NoTrace(opaque_node));
     }
 
+    /// 内联 SVG 的图元没有独立布局盒，由最外层的 SVG 图片代为绘制。
+    /// 沿途遇到隐藏的分组或脱离渲染树的根时，仍按通常规则取消动画。
+    fn painted_by_svg_root(node: &Node) -> bool {
+        if !node.is::<SVGElement>() {
+            return false;
+        }
+        for ancestor in node.inclusive_ancestors(ShadowIncluding::No) {
+            let Some(svg) = ancestor.downcast::<SVGElement>() else {
+                return false;
+            };
+            if svg
+                .upcast::<Element>()
+                .style_without_reflow()
+                .is_none_or(|style| style.get_display().is_none())
+            {
+                return false;
+            }
+            if ancestor.is::<SVGSVGElement>() && ancestor.is_being_rendered(None) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// This does five things:
     ///  - Cancel animations for any nodes that are no longer being rendered or delegating rendering.
     ///  - Process any new animations that were discovered after reflow.
@@ -212,7 +252,8 @@ impl AnimationManager {
             let rooted_nodes = self.rooted_animation_nodes.borrow();
             for (key, set) in sets.iter_mut() {
                 if rooted_nodes.get(&NoTrace(key.node)).is_some_and(|node| {
-                    !node.is_being_rendered_or_delegates_rendering(key.pseudo_element)
+                    !node.is_being_rendered_or_delegates_rendering(key.pseudo_element) &&
+                        (key.pseudo_element.is_some() || !Self::painted_by_svg_root(node))
                 }) {
                     set.cancel_all_animations();
                 }
@@ -360,7 +401,8 @@ impl AnimationManager {
     }
 
     fn handle_animation_presence_or_pending_events_change(&self, window: &Window) {
-        let has_running_animations = self.has_running_animations.get();
+        let has_running_animations =
+            self.has_running_animations.get() || !self.watched_animations.borrow().is_empty();
         let has_pending_events = !self.pending_events.borrow().is_empty();
 
         // Do not send the AnimationCallbacksAbsent state until all pending
@@ -380,7 +422,50 @@ impl AnimationManager {
             .read()
             .values()
             .map(|state| state.running_animation_and_transition_count())
-            .sum()
+            .sum::<usize>()
+            + self.watched_animations.borrow().len()
+    }
+
+    pub(crate) fn watch_finished_promise(&self, window: &Window, animation: &WebAnimation) {
+        let mut watched = self.watched_animations.borrow_mut();
+        if watched.iter().any(|entry| &**entry == animation) {
+            return;
+        }
+        watched.push(Dom::from_ref(animation));
+        if watched.len() == 1 {
+            drop(watched);
+            self.handle_animation_presence_or_pending_events_change(window);
+        }
+    }
+
+    pub(crate) fn update_finished_promises(
+        &self,
+        cx: &mut JSContext,
+        window: &Window,
+        default: &DocumentTimeline,
+    ) {
+        if self.watched_animations.borrow().is_empty() {
+            return;
+        }
+        // Promise 的解析可能执行脚本，先释放列表借用，允许回调重新播放或取消动画。
+        let mut finished = Vec::new();
+        self.watched_animations.borrow_mut().retain(|animation| {
+            animation.update_custom_timeline(window, default);
+            if !animation.needs_finish_tick() {
+                return false;
+            }
+            if animation.is_finished() {
+                finished.push(DomRoot::from_ref(&**animation));
+                return false;
+            }
+            true
+        });
+        if self.watched_animations.borrow().is_empty() {
+            self.handle_animation_presence_or_pending_events_change(window);
+        }
+        for animation in finished {
+            animation.resolve_finished_promise(cx);
+        }
     }
 
     /// Walk through the list of pending animations and start all of the ones that

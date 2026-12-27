@@ -244,6 +244,22 @@ const EXERCISE_WEBGL1_VAO: &str = r#"
     gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
     expect(`draw (read back [${pixel}])`, pixel.join() === "0,255,0,255");
 
+    // 原来的索引已在上一次绘制中缓存。局部重上传必须使旧范围失效。
+    gl.bufferSubData(gl.ELEMENT_ARRAY_BUFFER, 2, new Uint16Array([9]));
+    gl.drawElements(gl.TRIANGLES, 3, gl.UNSIGNED_SHORT, 0);
+    expect("拒绝超出顶点范围的索引", gl.getError() === gl.INVALID_OPERATION);
+    gl.bufferSubData(gl.ELEMENT_ARRAY_BUFFER, 2, new Uint16Array([1]));
+    gl.drawElements(gl.TRIANGLES, 3, gl.UNSIGNED_SHORT, 0);
+    expect("恢复有效索引后继续绘制");
+    const angle = gl.getExtension("ANGLE_instanced_arrays");
+    if (angle) {
+      // WebGL 1 继续要求至少一个顶点属性按顶点读取。
+      angle.vertexAttribDivisorANGLE(0, 1);
+      expect("设置实例除数");
+      angle.drawArraysInstancedANGLE(gl.TRIANGLES, 0, 3, 2);
+      expect("拒绝仅含实例属性的 WebGL 1 绘制", gl.getError() === gl.INVALID_OPERATION);
+    }
+
     ext.bindVertexArrayOES(null);
     ext.deleteVertexArrayOES(vao);
     expect("deleteVertexArrayOES", !ext.isVertexArrayOES(vao));
@@ -386,6 +402,45 @@ const WEBGL2_MATRIX_ATTRIBUTE_AND_SHADOW_SAMPLER: &str = r##"
       if (pixel.join() !== "0,255,0,255") {
         throw new Error("matrix attribute draw produced [" + pixel + "]");
       }
+    }
+
+    // 顶点位置由 gl_VertexID 产生。唯一的属性按实例读取，每个实例画半个画布。
+    step = "仅使用实例属性";
+    {
+      const p = program(
+        "#version 300 es\n" +
+        "layout(location=0) in float x;\n" +
+        "void main(){ gl_Position=vec4(x+float(gl_VertexID&1), float(gl_VertexID&2)-1., 0., 1.); }",
+        "#version 300 es\nprecision highp float; out vec4 color;\n" +
+        "void main(){ color = vec4(1.,0.,0.,1.); }"
+      );
+      gl.useProgram(p);
+      gl.bindVertexArray(gl.createVertexArray());
+      buffer(gl.ARRAY_BUFFER, new Float32Array([-1, 0]));
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 1, gl.FLOAT, false, 0, 0);
+      gl.vertexAttribDivisor(0, 1);
+      buffer(gl.ELEMENT_ARRAY_BUFFER, new Uint8Array([0, 1, 2, 3]));
+      const draws = [
+        n => gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n),
+        n => gl.drawElementsInstanced(gl.TRIANGLE_STRIP, 4, gl.UNSIGNED_BYTE, 0, n)
+      ];
+      for (const draw of draws) {
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        draw(2);
+        check("实例化绘制");
+        const pixel = new Uint8Array(4);
+        for (const x of [0, 3]) {
+          gl.readPixels(x, 2, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+          if (pixel.join() !== "255,0,0,255") throw new Error("实例未绘制 " + x);
+        }
+        draw(3);
+        if (gl.getError() !== gl.INVALID_OPERATION) throw new Error("未拒绝越界实例");
+      }
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 0, 3);
+      gl.drawElementsInstanced(gl.TRIANGLE_STRIP, 0, gl.UNSIGNED_BYTE, 0, 3);
+      check("空绘制不读取实例数据");
+      gl.bindVertexArray(null);
     }
 
     step = "shadow sampler uniform";

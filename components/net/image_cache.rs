@@ -42,7 +42,7 @@ use webrender_api::ImageKey as WebRenderImageKey;
 use webrender_api::units::DeviceIntSize;
 
 use crate::image_cache::KeyCacheState::PipelineClosed;
-use crate::svg_image::SvgProgram;
+use crate::svg_image::{RetainedLayer, SvgProgram, Viewport, render_frame};
 
 const MAX_SVG_DEPTH: u32 = 500;
 
@@ -113,6 +113,45 @@ fn parse_svg_document_in_memory(
         .map_err(|_| "Not a valid SVG document")
 }
 
+// 同一元素的 CSS 或脚本更新会替换整个 SVG 快照，声明式动画仍使用原来的文档时间。
+#[derive(Clone, Copy, MallocSizeOf)]
+struct InlineClock {
+    generation: u64,
+    start: f64,
+}
+
+fn decode_svg_frame(
+    bytes: &[u8],
+    cors: CorsStatus,
+    usvg_options: &usvg::Options,
+    font_resolver: &dyn FontResolver,
+    sample: Option<(InlineClock, f64)>,
+) -> Option<RasterOrVectorImage> {
+    let start_time = sample.map(|(clock, _)| clock.start);
+    let elapsed = sample.map_or(0.0, |(clock, now)| (now - clock.start).max(0.0));
+    let resolvers = build_usvg_resolvers(font_resolver);
+    let mut viewport = Viewport::default();
+    let program = SvgProgram::compile(bytes, &mut viewport);
+    let initial = program.as_ref().map(|program| program.sample(elapsed));
+    let parsed = initial
+        .as_ref()
+        .and_then(|xml| usvg::Tree::from_str(xml, usvg_options, &resolvers).ok());
+    let animation = program
+        .filter(|p| parsed.is_some() && p.end_time() > 0.0)
+        .map(Arc::new);
+    parsed
+        .or_else(|| parse_svg_document_in_memory(bytes, usvg_options, &resolvers).ok())
+        .map(|svg_tree| {
+            RasterOrVectorImage::Vector(VectorImageData {
+                svg_tree: Arc::new(svg_tree),
+                viewport,
+                animation,
+                start_time,
+                cors_status: cors,
+            })
+        })
+}
+
 fn decode_bytes_sync(
     image_decoder: &dyn ImageCodec,
     key: LoadKey,
@@ -131,25 +170,7 @@ fn decode_bytes_sync(
     });
 
     let image = if is_svg_document {
-        let resolvers = build_usvg_resolvers(font_resolver.as_ref());
-        let program = SvgProgram::compile(bytes);
-        let initial = program.as_ref().map(|program| program.sample(0.0));
-        let parsed = initial
-            .as_ref()
-            .and_then(|xml| usvg::Tree::from_str(xml, &usvg_options, &resolvers).ok());
-        let animation = program
-            .filter(|p| parsed.is_some() && p.end_time() > 0.0)
-            .map(Arc::new);
-        parsed
-            .or_else(|| parse_svg_document_in_memory(bytes, &usvg_options, &resolvers).ok())
-            .map(|svg_tree| {
-                RasterOrVectorImage::Vector(VectorImageData {
-                    svg_tree: Arc::new(svg_tree),
-                    animation,
-                    start_time: None,
-                    cors_status: cors,
-                })
-            })
+        decode_svg_frame(bytes, cors, &usvg_options, font_resolver.as_ref(), None)
     } else {
         load_from_memory(image_decoder, bytes, cors).map(RasterOrVectorImage::Raster)
     };
@@ -282,6 +303,7 @@ impl CompletedLoad {
 struct VectorImageData {
     #[conditional_malloc_size_of]
     svg_tree: Arc<usvg::Tree>,
+    viewport: Viewport,
     #[conditional_malloc_size_of]
     animation: Option<Arc<SvgProgram>>,
     start_time: Option<f64>,
@@ -377,6 +399,8 @@ enum LoadResult {
 /// by the resource thread, or decoded by a worker thread.
 #[derive(MallocSizeOf)]
 struct PendingLoad {
+    /// 仅由内联 SVG 的预解码路径设置。节点移除时必须能取消尚未完成的任务。
+    inline_svg: bool,
     /// The bytes loaded so far. Reset to an empty vector once loading
     /// is complete and the buffer has been transmitted to the decoder.
     bytes: ImageBytes,
@@ -424,6 +448,7 @@ impl PendingLoad {
         cors_setting: Option<CorsSettings>,
     ) -> PendingLoad {
         PendingLoad {
+            inline_svg: false,
             bytes: ImageBytes::InProgress(vec![]),
             metadata: None,
             metadata_attempt_len: 0,
@@ -471,6 +496,7 @@ struct RasterizationTask {
     #[ignore_malloc_size_of = "Fn is difficult to measure"]
     listeners: Vec<(PipelineId, ImageCacheResponseCallback)>,
     result: Option<RasterImage>,
+    inline: bool,
     sampling: bool,
     finished: bool,
 }
@@ -551,6 +577,12 @@ impl SvgRasterizationTaskStore {
     }
 }
 
+#[derive(MallocSizeOf)]
+struct CachedSvgLayer {
+    owner: Uuid,
+    layer: RetainedLayer,
+}
+
 /// ## Image cache implementation.
 #[derive(MallocSizeOf)]
 struct ImageCacheStore {
@@ -565,6 +597,8 @@ struct ImageCacheStore {
     /// rasterizing at different sizes, we use this hasmap to share the data.
     vector_images: FxHashMap<PendingImageId, VectorImageData>,
     active_svg: Vec<(PendingImageId, DeviceIntSize)>,
+    /// 仅保留当前显示列表中仍在使用的字形蒙版。
+    text_masks: FxHashMap<u64, WebRenderImageKey>,
 
     /// Vector images for which rasterization at a particular size has started
     /// or completed. If completed, the `result` member of `RasterizationTask`
@@ -577,6 +611,9 @@ struct ImageCacheStore {
     /// Last successfully rasterized image for each inline SVG element. It is kept alive
     /// while a mutation is reserialized and rasterized, so painting never drops the SVG.
     svg_fallback_images: FxHashMap<Uuid, RasterImage>,
+    svg_layer: Option<CachedSvgLayer>,
+    svg_clocks: FxHashMap<Uuid, InlineClock>,
+    svg_time: Option<f64>,
 
     /// The [`RasterImage`] used for the broken image icon, initialized lazily, only when necessary.
     #[conditional_malloc_size_of]
@@ -872,6 +909,7 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
                 completed_loads: HashMap::new(),
                 vector_images: FxHashMap::default(),
                 active_svg: Vec::new(),
+                text_masks: FxHashMap::default(),
                 rasterized_vector_images: FxHashMap::default(),
                 broken_image_icon_image: OnceCell::new(),
                 paint_api: paint_api.clone(),
@@ -880,6 +918,9 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
                 key_cache: KeyCache::new(),
                 svg_rasterization_task_store: SvgRasterizationTaskStore::default(),
                 svg_fallback_images: FxHashMap::default(),
+                svg_layer: None,
+                svg_clocks: FxHashMap::default(),
+                svg_time: None,
             })),
             svg_id_image_id_map: Arc::new(Mutex::new(FxHashMap::default())),
             broken_image_icon_data: self.broken_image_icon_data.clone(),
@@ -891,6 +932,7 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
     }
 }
 
+#[derive(Clone)]
 pub struct ImageCacheImpl {
     /// Per-[`ImageCache`] data.
     store: Arc<Mutex<ImageCacheStore>>,
@@ -912,8 +954,131 @@ pub struct ImageCacheImpl {
 }
 
 impl ImageCache for ImageCacheImpl {
+    fn prepare_inline_svg(
+        &self,
+        svg_id: Uuid,
+        url: ServoUrl,
+        origin: &ImmutableOrigin,
+        xml: Vec<u8>,
+    ) {
+        // 仅复用已有帧的像素尺寸。初次绘制、外部 SVG 及真正的网络请求沿用原路径。
+        let (key, size, sample) = {
+            let mut store = self.store.lock();
+            let Some(frame) = store.svg_fallback_images.get(&svg_id) else {
+                return;
+            };
+            let size =
+                DeviceIntSize::new(frame.metadata.width as i32, frame.metadata.height as i32);
+            if store
+                .completed_loads
+                .contains_key(&(url.clone(), origin.clone(), None))
+            {
+                return;
+            }
+            let CacheResult::Miss(Some((key, load))) =
+                store.pending_loads.get_cached(url.clone(), origin, None)
+            else {
+                return;
+            };
+            load.inline_svg = true;
+            // 快照地址的片段由 SVGSVGElement 写成 UUID-点击序号。同一点击序号
+            // 保留起点，再次点击必须重新触发动画，不能沿用已经结束的时间。
+            let generation = url
+                .fragment()
+                .and_then(|s| s.rsplit_once('-'))
+                .and_then(|(_, n)| n.parse::<u64>().ok())
+                .unwrap_or(0);
+            load.final_url = Some(url);
+            let sample = store.svg_time.map(|now| {
+                let fresh = InlineClock {
+                    generation,
+                    start: now,
+                };
+                let clock = store.svg_clocks.entry(svg_id).or_insert(fresh);
+                if clock.generation != generation {
+                    *clock = fresh;
+                }
+                (*clock, now)
+            });
+            (key, size, sample)
+        };
+
+        // 快照已经是 XML，无需等下一轮布局再走 data: 获取、解码和第三轮尺寸查询。
+        // 布局仍按真实尺寸查缓存，缩放时会另发正确尺寸的请求。
+        let cache = self.clone();
+        self.thread_pool.spawn(move || {
+            let image = decode_svg_frame(
+                &xml,
+                CorsStatus::Unsafe,
+                &cache.usvg_options,
+                cache.usvg_font_resolver.as_ref(),
+                sample,
+            );
+            let msg = DecoderMsg { key, image };
+            let mut store = cache.store.lock();
+            store.handle_decoder(msg);
+            if store.vector_images.contains_key(&key) {
+                drop(store);
+                cache.rasterize_vector_image(key, size, Some(svg_id));
+            }
+        });
+    }
+
+    fn layout_mask(
+        &self,
+        id: u64,
+        size: DeviceIntSize,
+        rasterize: &mut dyn FnMut() -> Option<Vec<u8>>,
+    ) -> Option<WebRenderImageKey> {
+        if let Some(key) = self.store.lock().text_masks.get(&id) {
+            return Some(*key);
+        }
+        let bytes = rasterize()?;
+        let width = u32::try_from(size.width).ok()?;
+        let height = u32::try_from(size.height).ok()?;
+        if bytes.len() != width.checked_mul(height)?.checked_mul(4)? as usize {
+            return None;
+        }
+        let mut image = RasterImage {
+            metadata: ImageMetadata { width, height },
+            format: PixelFormat::RGBA8,
+            frames: vec![ImageFrame {
+                delay: None,
+                byte_range: 0..bytes.len(),
+                width,
+                height,
+            }],
+            bytes: Arc::new(bytes),
+            id: None,
+            cors_status: CorsStatus::Unsafe,
+            load_time: None,
+            is_opaque: false,
+            loop_count: None,
+        };
+        let key = self.get_image_key()?;
+        let mut store = self.store.lock();
+        if let Some(existing) = store.text_masks.get(&id) {
+            return Some(*existing);
+        }
+        set_webrender_image_key(&store.paint_api, &mut image, key);
+        store.text_masks.insert(id, key);
+        Some(key)
+    }
+
     fn set_displayed_images(&self, keys: &[WebRenderImageKey], now: f64) {
         let mut store = self.store.lock();
+        store.svg_time = Some(now);
+        if !store.text_masks.is_empty() {
+            let displayed: FxHashSet<_> = keys.iter().copied().collect();
+            let paint_api = store.paint_api.clone();
+            store.text_masks.retain(|_, key| {
+                if displayed.contains(key) {
+                    return true;
+                }
+                paint_api.delete_image(*key);
+                false
+            });
+        }
         let ImageCacheStore {
             active_svg,
             vector_images,
@@ -944,6 +1109,7 @@ impl ImageCache for ImageCacheImpl {
 
     fn advance_svg_animations(&self, now: f64) -> bool {
         let mut guard = self.store.lock();
+        guard.svg_time = Some(now);
         let ImageCacheStore {
             active_svg,
             vector_images,
@@ -978,6 +1144,11 @@ impl ImageCache for ImageCacheImpl {
             let font_resolver = self.usvg_font_resolver.clone();
             let store = self.store.clone();
             let key = *key;
+            let viewport = if task.inline {
+                vector.viewport
+            } else {
+                Viewport::default()
+            };
             task.sampling = true;
             self.thread_pool.spawn(move || {
                 SUPPRESS_ABORT_IN_PANIC_HOOK.set(true);
@@ -987,11 +1158,9 @@ impl ImageCache for ImageCacheImpl {
                         .ok()?;
                     let mut pixmap =
                         tiny_skia::Pixmap::new(frame.metadata.width, frame.metadata.height)?;
-                    let transform = tiny_skia::Transform::from_scale(
-                        pixmap.width() as f32 / tree.size().width(),
-                        pixmap.height() as f32 / tree.size().height(),
-                    );
-                    resvg::render(&tree, transform, &mut pixmap.as_mut());
+                    let transform =
+                        viewport.transform(tree.size(), pixmap.width(), pixmap.height());
+                    render_frame(&tree, transform, &mut pixmap, false, None);
                     Some(pixmap.take())
                 }));
                 SUPPRESS_ABORT_IN_PANIC_HOOK.set(false);
@@ -1194,12 +1363,12 @@ impl ImageCache for ImageCacheImpl {
         // This early return relies on the fact that the result of image rasterization cannot
         // ever be `None`. If that were the case we would need to check whether the entry
         // in the `HashMap` was `Occupied` or not.
-        let completed = store
+        let task = store
             .rasterized_vector_images
             .entry((image_id, requested_size))
-            .or_default()
-            .result
-            .clone();
+            .or_default();
+        task.inline = svg_id.is_some();
+        let completed = task.result.clone();
         if let Some(result) = completed {
             if let Some(svg_id) = svg_id {
                 store.remove_svg_fallback(&svg_id);
@@ -1246,6 +1415,23 @@ impl ImageCache for ImageCacheImpl {
         {
             retired = store.retire_svg(old_id, Some(&svg_id));
         }
+        if let Some(id) = svg_id {
+            if vector_image.animation.is_none() {
+                store.svg_clocks.remove(&id);
+            } else if let Some(start) = store.svg_time {
+                store.svg_clocks.entry(id).or_insert(InlineClock {
+                    generation: 0,
+                    start,
+                });
+            }
+        }
+        // 有上一帧时才为动态内联 SVG 保留一个图层，静态图不驻留额外位图。
+        let owner = svg_id.filter(|id| store.svg_fallback_images.contains_key(id));
+        let previous_layer = store
+            .svg_layer
+            .as_ref()
+            .filter(|entry| Some(entry.owner) == owner)
+            .map(|entry| entry.layer.clone());
         let pending = store
             .svg_rasterization_task_store
             .is_or_set_being_rasterized(image_id, requested_size);
@@ -1257,10 +1443,18 @@ impl ImageCache for ImageCacheImpl {
 
         let store = self.store.clone();
         self.thread_pool.spawn(move || {
-            let transform = tiny_skia::Transform::from_scale(
-                tinyskia_requested_size.width() as f32 / natural_size.width() as f32,
-                tinyskia_requested_size.height() as f32 / natural_size.height() as f32,
-            );
+            let transform = if svg_id.is_some() {
+                vector_image.viewport.transform(
+                    vector_image.svg_tree.size(),
+                    tinyskia_requested_size.width(),
+                    tinyskia_requested_size.height(),
+                )
+            } else {
+                tiny_skia::Transform::from_scale(
+                    tinyskia_requested_size.width() as f32 / natural_size.width() as f32,
+                    tinyskia_requested_size.height() as f32 / natural_size.height() as f32,
+                )
+            };
             let mut pixmap = tiny_skia::Pixmap::new(
                 tinyskia_requested_size.width(),
                 tinyskia_requested_size.height(),
@@ -1280,7 +1474,14 @@ impl ImageCache for ImageCacheImpl {
             // doesn't use internal global state that could become invalid after the panic.
             SUPPRESS_ABORT_IN_PANIC_HOOK.set(true);
             let resvg_result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                resvg::render(&vector_image.svg_tree, transform, &mut pixmap.as_mut());
+                let tree = &vector_image.svg_tree;
+                let retained = if svg_id.is_some() || vector_image.animation.is_some() {
+                    render_frame(tree, transform, &mut pixmap, owner.is_some(), previous_layer)
+                } else {
+                    resvg::render(tree, transform, &mut pixmap.as_mut());
+                    None
+                };
+                let cached = owner.zip(retained).map(|(owner, layer)| CachedSvgLayer { owner, layer });
 
                 let bytes = pixmap.take();
                 let frame = ImageFrame {
@@ -1290,7 +1491,7 @@ impl ImageCache for ImageCacheImpl {
                     height: tinyskia_requested_size.height(),
                 };
 
-                RasterImage {
+                let image = RasterImage {
                     metadata: ImageMetadata {
                         width: tinyskia_requested_size.width(),
                         height: tinyskia_requested_size.height(),
@@ -1303,13 +1504,19 @@ impl ImageCache for ImageCacheImpl {
                     load_time: None,
                     is_opaque: false,
                     loop_count: None,
-                }
+                };
+                (image, cached)
             }));
             SUPPRESS_ABORT_IN_PANIC_HOOK.set(false);
 
             match resvg_result {
-                Ok(rasterized_image) => {
+                Ok((rasterized_image, cached)) => {
                     let mut store = store.lock();
+                    if store.vector_images.contains_key(&image_id) &&
+                        (cached.is_some() || store.svg_layer.as_ref().is_some_and(|n| Some(n.owner) == owner))
+                    {
+                        store.svg_layer = cached;
+                    }
                     store.load_image_with_keycache(PendingKey::Svg((
                         image_id,
                         rasterized_image,
@@ -1340,6 +1547,16 @@ impl ImageCache for ImageCacheImpl {
         cors_setting: &Option<CorsSettings>,
     ) {
         let mut store = self.store.lock();
+        let cache_key = (url.clone(), origin.clone(), *cors_setting);
+        if let Some(&id) = store.pending_loads.url_to_load_key.get(&cache_key)
+            && store
+                .pending_loads
+                .loads
+                .get(&id)
+                .is_some_and(|load| load.inline_svg)
+        {
+            store.complete_load(id, LoadResult::FailedToLoadOrDecode);
+        }
         store.remove_loaded_image(url, origin, cors_setting);
     }
 
@@ -1552,6 +1769,12 @@ impl ImageCacheStore {
                     .filter_map(|image| image.id.map(ImageUpdate::DeleteImage)),
             )
             .chain(
+                self.text_masks
+                    .values()
+                    .copied()
+                    .map(ImageUpdate::DeleteImage),
+            )
+            .chain(
                 self.broken_image_icon_image
                     .get()
                     .and_then(|icon| icon.as_ref())
@@ -1566,12 +1789,16 @@ impl ImageCacheStore {
         // Clear these fields, since `clear()` will be called multiple times,
         // explicitly on pipeline close, and again on Drop (as a safeguard,
         // since we could forget to explicitly clear).
+        self.text_masks.clear();
         self.completed_loads = Default::default();
         self.vector_images = Default::default();
         self.active_svg.clear();
         self.rasterized_vector_images = Default::default();
         self.svg_rasterization_task_store = Default::default();
         self.svg_fallback_images = Default::default();
+        self.svg_layer = None;
+        self.svg_clocks.clear();
+        self.svg_time = None;
         self.pending_loads = Default::default();
         self.key_cache = Default::default();
 
@@ -1661,6 +1888,10 @@ impl ImageCacheImpl {
         let mut store = self.store.lock();
         if !keep_fallback {
             store.remove_svg_fallback(svg_id);
+            store.svg_clocks.remove(svg_id);
+            if store.svg_layer.as_ref().is_some_and(|entry| entry.owner == *svg_id) {
+                store.svg_layer = None;
+            }
         }
         let Some(id) = self.svg_id_image_id_map.lock().remove(svg_id) else {
             return;

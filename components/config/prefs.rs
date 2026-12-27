@@ -40,6 +40,13 @@ pub fn add_observer(observer: Box<dyn PreferencesObserver>) {
 /// Update the values of the global preferences for the current process. This also notifies the
 /// observers previously added using [`add_observer`].
 pub fn set(preferences: Preferences) {
+    // 字形蒙版和描边随绘制管线提供。默认配置首次初始化也需要同步 Stylo。
+    stylo_static_prefs::set_pref!("layout.css.background-clip.text.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.webkit-text-stroke.enabled", true);
+
+    // 选择器查询和样式表共用 Stylo 的关系选择器开关。
+    stylo_static_prefs::set_pref!("layout.css.has-selector.enabled", true);
+
     // Get list of changes, returning early if the preferences haven't changed.
     let changed = preferences.diff(&PREFERENCES.read().unwrap());
     if changed.is_empty() {

@@ -280,11 +280,11 @@ impl<'a> Sheet<'a> {
                 if !values.is_empty() {
                     tracks.insert(
                         name.to_owned(),
-                        Track {
+                        vec![Track {
                             timing: timing.clone(),
                             frames: values,
                             splines: Vec::new(),
-                        },
+                        }],
                     );
                 }
             }

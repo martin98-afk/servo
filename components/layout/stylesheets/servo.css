@@ -438,12 +438,9 @@ details[open]::details-content {
   display: block;
 }
 
-/*
- * Until servo supports svg properly, make sure to at least prevent svg
- * children from being layed out and rendered like usual html.
- * https://github.com/servo/servo/issues/10646
- */
-svg > * {
+/* 内联 SVG 根作为替换元素绘制。可见分组需要参与层叠，否则其后代在
+ * 序列化时拿不到计算样式。定义子树保留原始属性，供 use 等引用继承。 */
+svg defs, svg symbol, svg pattern, svg marker, svg mask, svg clipPath, svg filter {
   display: none;
 }
 

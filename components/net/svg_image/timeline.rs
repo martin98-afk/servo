@@ -161,10 +161,8 @@ pub(super) struct Track {
 }
 
 impl Track {
-    pub fn sample(&self, now: f64, base: &str) -> String {
-        let Some(t) = self.timing.progress(now) else {
-            return base.to_owned();
-        };
+    pub fn sample(&self, now: f64, base: &str) -> Option<String> {
+        let t = self.timing.progress(now)?;
         let i = self.frames.partition_point(|(offset, _)| *offset <= t);
         let (start, left) = i.checked_sub(1).map_or((0.0, base), |j| {
             (self.frames[j].0, self.frames[j].1.as_str())
@@ -174,7 +172,7 @@ impl Track {
             .get(i)
             .map_or((1.0, base), |(o, v)| (*o, v.as_str()));
         if start >= end || t == start || left == right {
-            return left.to_owned();
+            return Some(left.to_owned());
         }
         let easing = self
             .splines
@@ -182,13 +180,13 @@ impl Track {
             .copied()
             .unwrap_or(self.timing.easing);
         let fraction = easing.sample((t - start) / (end - start));
-        interpolate(left, right, fraction).unwrap_or_else(|| {
+        Some(interpolate(left, right, fraction).unwrap_or_else(|| {
             if fraction < 0.5 {
                 left.to_owned()
             } else {
                 right.to_owned()
             }
-        })
+        }))
     }
 }
 

@@ -5480,6 +5480,9 @@ impl Document {
             .update_for_new_timeline_value(&self.window, current_timeline_value);
         self.maybe_mark_animating_nodes_as_dirty(cx.no_gc());
 
+        self.animation_manager
+            .update_finished_promises(cx, self.window(), &self.timeline);
+
         // > 3. Perform a microtask checkpoint.
         self.window().perform_a_microtask_checkpoint(cx);
 

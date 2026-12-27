@@ -778,6 +778,14 @@ impl Font {
         })
     }
 
+    /// 用排版时的字体和可变轴生成字形轮廓，避免再次读取系统字体文件。
+    pub fn outline_scaler(&self) -> skrifa::ScalerFont {
+        skrifa::ScalerFont::unhinted(
+            (**self.skrifa_font).clone(),
+            Some(self.descriptor.pt_size.to_f32_px()),
+        )
+    }
+
     /// Return a reference to the [`SkrifaFont`] for this [`Font`].
     pub(crate) fn skrifa_font(&self) -> &Arc<SkrifaFont> {
         &self.skrifa_font

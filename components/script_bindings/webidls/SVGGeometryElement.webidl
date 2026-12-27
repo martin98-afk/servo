@@ -9,6 +9,8 @@ interface SVGGeometryElement : SVGGraphicsElement {
 
   //boolean isPointInFill(optional DOMPointInit point = {});
   //boolean isPointInStroke(optional DOMPointInit point = {});
-  //float getTotalLength();
-  //DOMPoint getPointAtLength(float distance);
+  // 当前仅几何图元支持填充边界，文字与容器的测量另行实现。
+  [NewObject] DOMRect getBBox();
+  float getTotalLength();
+  [NewObject, Throws] DOMPoint getPointAtLength(float distance);
 };

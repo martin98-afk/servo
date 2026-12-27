@@ -38,6 +38,7 @@ use crate::dom::node::Node;
 use crate::dom::processinginstruction::ProcessingInstruction;
 use crate::dom::servoparser::{ParsingAlgorithm, Sink};
 use crate::dom::shadowroot::shadowroot::ShadowRoot;
+use crate::dom::svg::svgsvgelement::SVGSVGElement;
 
 #[derive(JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
@@ -129,10 +130,17 @@ impl Tokenizer {
 }
 
 /// <https://html.spec.whatwg.org/multipage/#html-fragment-serialisation-algorithm>
+#[derive(Clone, Copy)]
+pub(crate) enum SerializationMode<'a> {
+    Html,
+    Xml,
+    SvgSnapshot(&'a SVGSVGElement),
+}
+
 fn start_element<S: Serializer>(
     element: &Element,
     serializer: &mut S,
-    skip_duplicate_xmlns: bool,
+    mode: SerializationMode<'_>,
 ) -> io::Result<()> {
     let name = QualName::new(
         None,
@@ -162,7 +170,7 @@ fn start_element<S: Serializer>(
         // XML when the element already carries the same default xmlns attribute.
         // HTML-parsed SVG can also retain xmlns as an unnamespaced attribute, so
         // compare the qualified name and value rather than the attribute namespace.
-        let is_duplicate_xmlns = skip_duplicate_xmlns
+        let is_duplicate_xmlns = !matches!(mode, SerializationMode::Html)
             && !element.namespace().is_empty()
             && qname.prefix.is_none()
             && qname.local == local_name!("xmlns")
@@ -171,6 +179,21 @@ fn start_element<S: Serializer>(
         (!is_duplicate_xmlns).then_some((qname, value))
     }));
 
+    if let SerializationMode::SvgSnapshot(svg) = mode
+        && element.namespace() == &ns!(svg)
+    {
+        svg.snapshot_attributes(element, |name, value| {
+            let value = AttrValue::String(value);
+            if let Some((_, attr)) = attributes
+                .iter_mut()
+                .find(|(q, _)| q.ns == ns!() && q.local == name)
+            {
+                *attr = value;
+            } else {
+                attributes.push((QualName::new(None, ns!(), name), value));
+            }
+        });
+    }
     let attr_refs = attributes.iter().map(|(qname, value)| {
         let ar: AttrRef = (qname, &**value);
         ar
@@ -301,7 +324,7 @@ pub(crate) fn serialize_html_fragment<S: Serializer>(
     traversal_scope: TraversalScope,
     serialize_shadow_roots: bool,
     shadow_roots: Vec<DomRoot<ShadowRoot>>,
-    skip_duplicate_xmlns: bool,
+    mode: SerializationMode<'_>,
 ) -> io::Result<()> {
     let iter = SerializationIterator::new(
         cx,
@@ -311,12 +334,27 @@ pub(crate) fn serialize_html_fragment<S: Serializer>(
         shadow_roots,
     );
 
-    for cmd in iter {
+    let mut references = Vec::new();
+    let mut iter = iter.peekable();
+    while let Some(cmd) = iter.next() {
         match cmd {
             SerializationCommand::OpenElement(n) => {
-                start_element(&n, serializer, skip_duplicate_xmlns)?;
+                start_element(&n, serializer, mode)?;
+                if let SerializationMode::SvgSnapshot(svg) = mode
+                    && n.local_name() == &local_name!("use")
+                    && let Some(target) = svg.external_use_target(cx, &n)
+                    && !references.contains(&target)
+                {
+                    references.push(target);
+                }
             },
             SerializationCommand::CloseElement(name) => {
+                if !references.is_empty() && iter.peek().is_none() {
+                    // 根节点闭合前补入外部引用，不递归展开引用链，也不修改原文档。
+                    for target in references.drain(..) {
+                        HtmlSerialize::new(target.upcast()).serialize(serializer, IncludeNode)?;
+                    }
+                }
                 serializer.end_elem(name)?;
             },
             SerializationCommand::SerializeNonelement(n) => match n.type_id() {
@@ -386,11 +424,22 @@ pub(crate) fn serialize_html_fragment<S: Serializer>(
 
 pub(crate) struct HtmlSerialize<'a> {
     node: &'a Node,
+    mode: SerializationMode<'a>,
 }
 
 impl<'a> HtmlSerialize<'a> {
     pub(crate) fn new(node: &'a Node) -> HtmlSerialize<'a> {
-        HtmlSerialize { node }
+        HtmlSerialize {
+            node,
+            mode: SerializationMode::Xml,
+        }
+    }
+
+    pub(crate) fn for_svg(svg: &'a SVGSVGElement) -> Self {
+        Self {
+            node: svg.upcast(),
+            mode: SerializationMode::SvgSnapshot(svg),
+        }
     }
 }
 
@@ -410,7 +459,7 @@ impl Serialize for HtmlSerialize<'_> {
             traversal_scope,
             false,
             vec![],
-            true,
+            self.mode,
         )
     }
 }

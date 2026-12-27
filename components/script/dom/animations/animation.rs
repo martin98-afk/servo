@@ -12,6 +12,7 @@ use script_bindings::codegen::GenericBindings::AnimationBinding::{
     AnimationMethods, AnimationPlayState,
 };
 use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
+use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use script_bindings::error::{Error, Fallible};
 use script_bindings::inheritance::Castable;
 use script_bindings::num::Finite;
@@ -20,10 +21,12 @@ use script_bindings::root::DomRoot;
 use script_bindings::str::DOMString;
 
 use crate::dom::animationeffect::AnimationEffect;
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::MutNullableDom;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::types::AnimationTimeline;
+use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
+use crate::dom::types::{AnimationTimeline, DocumentTimeline};
 use crate::dom::window::Window;
 
 /// <https://drafts.csswg.org/web-animations-1/#animation>
@@ -48,6 +51,9 @@ pub(crate) struct Animation {
 
     /// <https://drafts.csswg.org/web-animations-1/#hold-time>
     hold_time: Cell<Option<f64>>,
+
+    /// <https://drafts.csswg.org/web-animations-1/#current-finished-promise>
+    finished_promise: DomRefCell<Option<TracedPromise>>,
 }
 
 impl Animation {
@@ -60,6 +66,7 @@ impl Animation {
             playback_rate: Cell::new(1.0),
             start_time: Cell::new(None),
             hold_time: Cell::new(None),
+            finished_promise: Default::default(),
         }
     }
 
@@ -169,6 +176,65 @@ impl Animation {
             return AnimationPlayState::Finished;
         }
         AnimationPlayState::Running
+    }
+
+    /// 仅在脚本读取过 finished 且时间轴可以到达终点时请求刷新。
+    pub(crate) fn needs_finish_tick(&self) -> bool {
+        self.finished_promise
+            .borrow()
+            .as_ref()
+            .is_some_and(|p| p.is_pending())
+            && match self.play_state() {
+                AnimationPlayState::Finished => true,
+                AnimationPlayState::Running => {
+                    let rate = self.playback_rate.get();
+                    rate < 0.0 || (rate > 0.0 && self.effect_end().is_finite())
+                },
+                _ => false,
+            }
+    }
+
+    pub(crate) fn is_finished(&self) -> bool {
+        self.play_state() == AnimationPlayState::Finished
+    }
+
+    fn update_finished_state(&self) {
+        let promise = self.finished_promise.borrow();
+        let Some(current) = promise.as_ref() else {
+            return;
+        };
+        let reset = current.is_fulfilled() && self.play_state() != AnimationPlayState::Finished;
+        drop(promise);
+        if reset {
+            self.finished_promise.borrow_mut().take();
+        } else if self.needs_finish_tick() {
+            let global = self.global();
+            let window = global.as_window();
+            window
+                .Document()
+                .animation_manager()
+                .watch_finished_promise(window, self);
+        }
+    }
+
+    /// 非默认的文档时间轴使用自己的时间原点。
+    pub(crate) fn update_custom_timeline(&self, window: &Window, default: &DocumentTimeline) {
+        if let Some(timeline) = self.timeline.get()
+            && let Some(timeline) = timeline.downcast::<DocumentTimeline>()
+            && timeline != default
+        {
+            timeline.update(window);
+        }
+    }
+
+    pub(crate) fn resolve_finished_promise(&self, cx: &mut JSContext) {
+        let promise = self.finished_promise.borrow().as_ref().map(|p| p.root(cx));
+        if let Some(promise) = promise
+            && promise.is_pending()
+            && self.play_state() == AnimationPlayState::Finished
+        {
+            promise.resolve_native(cx, self);
+        }
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#play-an-animation>
@@ -348,6 +414,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         // > Setting this attribute updates the object’s associated effect using
         // > the procedure to set the associated effect of an animation.
         self.set_the_associated_effect(effect);
+        self.update_finished_state();
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-animation-effect-timeline-timeline>
@@ -360,6 +427,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         // > Setting this attribute updates the object’s timeline using the procedure
         // > to set the timeline of an animation.
         self.set_the_timeline(timeline);
+        self.update_finished_state();
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-starttime>
@@ -393,6 +461,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         } else {
             self.hold_time.set(previous_current_time);
         }
+        self.update_finished_state();
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-currenttime>
@@ -405,7 +474,9 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         // Run the steps to silently set the current time to the new value. This
         // implementation completes any pending pause task synchronously, so there are no
         // additional steps to perform here.
-        self.set_current_time_silently(current_time.map(|current_time| *current_time))
+        self.set_current_time_silently(current_time.map(|current_time| *current_time))?;
+        self.update_finished_state();
+        Ok(())
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-playbackrate>
@@ -424,6 +495,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
             // Setting the current time can only fail when the seek time is unresolved.
             let _ = self.set_current_time_silently(Some(previous_time));
         }
+        self.update_finished_state();
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-playstate>
@@ -431,24 +503,59 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         self.play_state()
     }
 
+    /// <https://drafts.csswg.org/web-animations-1/#dom-animation-finished>
+    fn Finished(&self, cx: &mut JSContext) -> RootedPromise {
+        if let Some(promise) = self.finished_promise.borrow().as_ref() {
+            return promise.root(cx);
+        }
+        let promise = Promise::new(cx, &self.global());
+        *self.finished_promise.borrow_mut() = Some(promise.to_traced());
+        if self.play_state() == AnimationPlayState::Finished {
+            self.resolve_finished_promise(cx);
+        } else {
+            self.update_finished_state();
+        }
+        promise
+    }
+
     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-cancel>
-    fn Cancel(&self) -> Result<(), Error> {
+    fn Cancel(&self, cx: &mut JSContext) -> Result<(), Error> {
+        let was_idle = self.play_state() == AnimationPlayState::Idle;
         self.cancel_animation();
+        if !was_idle {
+            let promise = self
+                .finished_promise
+                .borrow_mut()
+                .take()
+                .map(|p| p.root(cx));
+            if let Some(promise) = promise
+                && promise.is_pending()
+            {
+                promise.reject_error(cx, Error::Abort(None));
+                promise.set_promise_is_handled(cx);
+            }
+        }
         Ok(())
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-finish>
-    fn Finish(&self) -> Result<(), Error> {
-        self.finish_animation()
+    fn Finish(&self, cx: &mut JSContext) -> Result<(), Error> {
+        self.finish_animation()?;
+        self.resolve_finished_promise(cx);
+        Ok(())
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-play>
     fn Play(&self) -> Fallible<()> {
-        self.play_animation()
+        self.play_animation()?;
+        self.update_finished_state();
+        Ok(())
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-pause>
     fn Pause(&self) -> Result<(), Error> {
-        self.pause_animation()
+        self.pause_animation()?;
+        self.update_finished_state();
+        Ok(())
     }
 }

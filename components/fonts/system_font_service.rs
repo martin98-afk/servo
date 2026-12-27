@@ -327,6 +327,17 @@ impl SystemFontService {
         family: &SingleFontFamily,
     ) -> LowercaseFontFamilyName {
         let generic = match family {
+            #[cfg(target_os = "macos")]
+            SingleFontFamily::FamilyName(family_name)
+                if family_name.syntax
+                    == style::values::computed::font::FontFamilyNameSyntax::Identifiers
+                    && ["-apple-system", "BlinkMacSystemFont"]
+                        .iter()
+                        .any(|alias| alias.eq_ignore_ascii_case(&family_name.name)) =>
+            {
+                // 复用系统界面字体的选择逻辑，避免在后面的中文字体中选取拉丁字形。
+                &GenericFontFamily::SystemUi
+            },
             SingleFontFamily::FamilyName(family_name) => return family_name.name.clone().into(),
             SingleFontFamily::Generic(generic) => generic,
         };

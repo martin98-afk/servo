@@ -3759,7 +3759,7 @@ impl Node {
             traversal_scope,
             serialize_shadow_roots,
             shadow_roots,
-            false,
+            crate::dom::servoparser::html::SerializationMode::Html,
         )
         .expect("Serializing node failed");
 

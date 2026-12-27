@@ -244,3 +244,134 @@ fn test_input_does_not_speed_up_animations() {
         "{frames} animation frames in a quarter of a second"
     );
 }
+
+#[test]
+fn web_animation_finished_follows_the_document_timeline() {
+    let test = ServoTest::new_with_builder(|builder| {
+        builder.preferences(servo::Preferences {
+            dom_web_animations_enabled: true,
+            ..Default::default()
+        })
+    });
+    let delegate = Rc::new(WebViewDelegateImpl::default());
+    let view = WebViewBuilder::new(test.servo(), test.rendering_context.clone())
+        .delegate(delegate.clone())
+        .url(Url::parse("data:text/html,<!doctype html><body>").unwrap())
+        .build();
+    view.show();
+    common::show_webview_and_wait_for_rendering_to_be_ready(&test, &view, &delegate);
+    let eval = |script| evaluate_javascript(&test, view.clone(), script).unwrap();
+    // 不提供额外的 requestAnimationFrame，完成通知必须能独立驱动文档时间轴。
+    let initial = eval(
+        r#"
+        const a = document.body.animate({opacity:[0,1]}, 80);
+        let done = false, canceled = '', forced = false, early = false;
+        const first = a.finished;
+        first.then(value => { done = value === a && a.playState === 'finished' });
+        const b = document.body.animate({opacity:[0,1]}, 10000);
+        const pending = b.finished;
+        pending.catch(e => canceled = e.name);
+        b.cancel();
+        const c = document.body.animate({opacity:[0,1]}, 10000);
+        c.pause();
+        const paused = c.finished;
+        paused.then(value => { forced = value === c; early = !canFinish; });
+        let canFinish = false;
+        first === a.finished && pending !== b.finished && c.playState === 'paused'
+    "#,
+    );
+    assert!(matches!(initial, JSValue::Boolean(true)), "{initial:?}");
+    let start = Instant::now();
+    loop {
+        test.servo().spin_event_loop();
+        view.paint();
+        if matches!(
+            eval("done && canceled === 'AbortError'"),
+            JSValue::Boolean(true)
+        ) {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            eval("JSON.stringify([done,canceled,a.playState,a.currentTime])")
+        );
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    let replay = eval(
+        r#"
+        canFinish = true;
+        c.finish();
+        const same = a.finished === first && c.finished === paused;
+        a.play();
+        same && a.finished !== first
+    "#,
+    );
+    assert!(matches!(replay, JSValue::Boolean(true)), "{replay:?}");
+    assert!(matches!(eval("forced && !early"), JSValue::Boolean(true)));
+}
+
+#[test]
+fn sandboxed_frame_observes_its_viewport_without_exposing_remote_bounds() {
+    use base64::prelude::*;
+
+    let test = ServoTest::new_with_builder(|builder| {
+        builder.preferences(servo::Preferences {
+            dom_intersection_observer_enabled: true,
+            ..Default::default()
+        })
+    });
+    let delegate = Rc::new(WebViewDelegateImpl::default());
+    let child = r#"<!doctype html><body style="margin:0">
+        <div id="near" style="height:40px"></div>
+        <div id="far" style="margin-top:200px;height:40px"></div>
+        <script>
+        const observer = new IntersectionObserver(entries => {
+            for (const e of entries) {
+                parent.postMessage([e.target.id, e.isIntersecting, e.rootBounds === null,
+                                    e.boundingClientRect.height], '*');
+            }
+        }, {rootMargin:'500px'});
+        observer.observe(document.getElementById('near'));
+        observer.observe(document.getElementById('far'));
+        </script>"#;
+    let page = format!(
+        r#"<!doctype html><script>
+            window.results = {{}};
+            onmessage = e => {{ results[e.data[0]] = e.data.slice(1) }};
+        </script><iframe width="220" height="100" sandbox="allow-scripts"
+            src="data:text/html;base64,{}"></iframe>"#,
+        BASE64_STANDARD.encode(child)
+    );
+    let view = WebViewBuilder::new(test.servo(), test.rendering_context.clone())
+        .delegate(delegate.clone())
+        .url(
+            Url::parse(&format!(
+                "data:text/html;base64,{}",
+                BASE64_STANDARD.encode(page)
+            ))
+            .unwrap(),
+        )
+        .build();
+    view.show();
+    common::show_webview_and_wait_for_rendering_to_be_ready(&test, &view, &delegate);
+    let start = Instant::now();
+    loop {
+        test.servo().spin_event_loop();
+        view.paint();
+        let data = evaluate_javascript(
+            &test,
+            view.clone(),
+            "JSON.stringify([results.near,results.far])",
+        )
+        .unwrap();
+        if matches!(&data, JSValue::String(s) if s == "[[true,true,40],[false,true,40]]") {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "框架内的观察结果为 {data:?}"
+        );
+        std::thread::sleep(Duration::from_millis(8));
+    }
+}

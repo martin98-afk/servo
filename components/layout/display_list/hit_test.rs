@@ -219,6 +219,9 @@ impl PaintTraversalHandler for HitTest<'_> {
 
 impl Clip {
     fn contains(&self, point: LayoutPoint) -> bool {
+        if let Some(path) = self.path.as_ref() {
+            return path.contains(point);
+        }
         rounded_rect_contains_point(self.rect, &self.radii, point)
     }
 }
