@@ -368,15 +368,16 @@ impl GlobalScope {
             // Step 8. If preventErrorReporting is false, then upon rejection of evaluationPromise
             // with reason, report an exception given by reason for script's settings object's
             // global object.
-            let throw_result = unsafe {
+            // 顶层 await 会让求值 Promise 保持 pending，不能同步读取拒绝原因。
+            let registered = unsafe {
                 ThrowOnModuleEvaluationFailure(
                     cx,
                     evaluation_promise.handle(),
-                    ModuleErrorBehaviour::ThrowModuleErrorsSync,
+                    ModuleErrorBehaviour::ReportModuleErrorsAsync,
                 )
             };
 
-            if !throw_result {
+            if !registered {
                 report_pending_exception(cx);
             }
         });

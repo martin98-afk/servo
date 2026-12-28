@@ -89,6 +89,45 @@ fn test_evaluate_javascript_basic() {
 }
 
 #[test]
+fn module_errors_after_top_level_await() {
+    let servo_test = ServoTest::new();
+    let url = url::Url::parse(
+        r#"data:text/html,<!doctype html>
+        <script>
+          window.errors = [];
+          window.addEventListener('error', event => {
+            window.errors.push(event.error?.message ?? event.message);
+            event.preventDefault();
+          });
+          window.addEventListener('unhandledrejection', () => window.errors.push('unhandled'));
+        </script>
+        <script type=module>await 0; window.resumed = true;</script>
+        <script type=module>await 0; throw new Error('after await');</script>
+        <script type=module>throw new Error('sync');</script>"#,
+    )
+    .unwrap();
+    let webview = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
+        .delegate(Rc::new(WebViewDelegateImpl::default()))
+        .url(url.clone())
+        .build();
+    servo_test.spin(|| webview.url().as_ref() != Some(&url));
+
+    let result = evaluate_javascript(
+        &servo_test,
+        webview,
+        "[window.resumed, ...window.errors.sort()]",
+    );
+    assert_eq!(
+        result,
+        Ok(JSValue::Array(vec![
+            JSValue::Boolean(true),
+            JSValue::String("after await".into()),
+            JSValue::String("sync".into()),
+        ]))
+    );
+}
+
+#[test]
 fn test_evaluate_javascript_panic() {
     let servo_test = ServoTest::new();
     let delegate = Rc::new(WebViewDelegateImpl::default());
