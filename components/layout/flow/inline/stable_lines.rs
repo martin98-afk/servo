@@ -280,7 +280,9 @@ pub(super) fn layout(
             layout.push_shaped_text_slice_to_unbreakable_segment(
                 first,
                 text,
-                &segment.info,
+                segment.info.font_info.font.clone(),
+                segment.info.font_info.bidi_level,
+                segment.info.orientation,
                 offset..next,
             );
             layout.current_line_segment.inline_size = advance;
@@ -289,7 +291,14 @@ pub(super) fn layout(
             while start < end {
                 let (count, slice) = next_span(start, end);
                 let next: Utf32CodeUnits = offset + slice.character_count();
-                layout.push_text_item(slice, text, &segment.info, offset..next);
+                layout.push_text_item(
+                    slice,
+                    text,
+                    segment.info.font_info.font.clone(),
+                    segment.info.font_info.bidi_level,
+                    segment.info.orientation,
+                    offset..next,
+                );
                 offset = next;
                 start += count;
             }

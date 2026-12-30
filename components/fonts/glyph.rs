@@ -14,6 +14,7 @@ use itertools::Either;
 use log::{debug, error};
 use malloc_size_of_derive::MallocSizeOf;
 use servo_base::text::Utf32CodeUnits;
+use skrifa::GlyphId;
 
 use crate::{GlyphShapingResult, ShapedGlyph, ShapingOptions};
 
@@ -39,7 +40,7 @@ impl GlyphEntry {
         assert!(is_simple_glyph_id(id));
         assert!(is_simple_advance(advance));
 
-        let id_mask = id;
+        let id_mask = id.to_u32();
         let Au(advance) = advance;
         let advance_mask = (advance as u32) << GLYPH_ADVANCE_SHIFT;
 
@@ -52,11 +53,7 @@ impl GlyphEntry {
     }
 }
 
-/// The id of a particular glyph within a font
-pub(crate) type GlyphId = u32;
-
 // TODO: make this more type-safe.
-
 const FLAG_CHAR_IS_WORD_SEPARATOR: u32 = 0x40000000;
 const FLAG_IS_SIMPLE_GLYPH: u32 = 0x80000000;
 
@@ -72,7 +69,7 @@ const GLYPH_ID_MASK: u32 = 0x0000FFFF;
 // unicode char.
 
 fn is_simple_glyph_id(id: GlyphId) -> bool {
-    (id & GLYPH_ID_MASK) == id
+    (id.to_u32() & GLYPH_ID_MASK) == id.to_u32()
 }
 
 fn is_simple_advance(advance: Au) -> bool {
@@ -92,7 +89,7 @@ impl GlyphEntry {
 
     #[inline]
     fn id(&self) -> GlyphId {
-        self.value & GLYPH_ID_MASK
+        GlyphId::from(self.value & GLYPH_ID_MASK)
     }
 
     /// True if the original character was a word separator. These include spaces
@@ -128,7 +125,7 @@ impl GlyphEntry {
 #[derive(Clone, MallocSizeOf)]
 pub struct DetailedGlyphEntry {
     /// The id of the this glyph within the font.
-    id: u32,
+    id: GlyphId,
     /// The advance that this glyphs needs ie the distance between where this
     /// glyph is painted and the next is painted.
     advance: Au,
@@ -292,8 +289,8 @@ impl ShapedText {
             // this glyph corresponds to. More than one glyph can share a cluster.
             let glyph_cluster = shaped_glyph.string_byte_offset;
 
-            if let Some(previous_character_offset) = previous_character_offset &&
-                previous_character_offset == glyph_cluster
+            if let Some(previous_character_offset) = previous_character_offset
+                && previous_character_offset == glyph_cluster
             {
                 glyph_store.add_glyph_for_current_character(&shaped_glyph, options);
                 continue;
@@ -471,9 +468,10 @@ impl ShapedText {
 
 impl ShapedGlyph {
     fn can_be_simple_glyph(&self) -> bool {
-        is_simple_glyph_id(self.glyph_id) &&
-            is_simple_advance(self.advance) &&
-            self.offset
+        is_simple_glyph_id(self.glyph_id)
+            && is_simple_advance(self.advance)
+            && self
+                .offset
                 .is_none_or(|offset| offset == Default::default())
     }
 
@@ -640,10 +638,10 @@ impl ShapedTextSlice {
     pub fn contiguous_prefix(parts: &[Arc<Self>]) -> (usize, Arc<Self>) {
         let first = &parts[0];
         let mergeable = |part: &Self| {
-            !part.all_white_space &&
-                part.trailing_white_space.removable.count == 0 &&
-                part.trailing_white_space.hangable.count == 0 &&
-                part.total_word_separators == 0
+            !part.all_white_space
+                && part.trailing_white_space.removable.count == 0
+                && part.trailing_white_space.hangable.count == 0
+                && part.total_word_separators == 0
         };
         if parts.len() == 1 || first.is_rtl() || !mergeable(first) {
             return (1, first.clone());
@@ -651,9 +649,9 @@ impl ShapedTextSlice {
         let mut line = (**first).clone();
         let mut count = 1;
         for part in &parts[1..] {
-            if !Arc::ptr_eq(&line.shaped_text, &part.shaped_text) ||
-                line.glyph_range.end != part.glyph_range.start ||
-                !mergeable(part)
+            if !Arc::ptr_eq(&line.shaped_text, &part.shaped_text)
+                || line.glyph_range.end != part.glyph_range.start
+                || !mergeable(part)
             {
                 break;
             }
@@ -727,8 +725,8 @@ impl ShapedTextSlice {
 
     /// Whether or not this [`ShapedTextSlice`] has any non-hangable and non-removable glyphs.
     pub fn has_non_hangable_non_removable_content(&self) -> bool {
-        self.trailing_white_space.removable.count + self.trailing_white_space.hangable.count <
-            self.glyph_count()
+        self.trailing_white_space.removable.count + self.trailing_white_space.hangable.count
+            < self.glyph_count()
     }
 
     /// The advance of this [`ShapedTextSlice`] that is removable at the end of a line.
@@ -929,8 +927,8 @@ impl ShapedTextSlicer {
         for glyph in iterator {
             // When glyphs span two character slices, prioritize the first slice and also
             // ensure that glyphs that span zero characters are also included there.
-            if self.current_character_offset >= desired_character_offset &&
-                glyph.character_count().0 > 0
+            if self.current_character_offset >= desired_character_offset
+                && glyph.character_count().0 > 0
             {
                 break;
             }
@@ -994,7 +992,8 @@ mod compact_lines {
         let mut text = ShapedText::new(1, false);
         text.character_count = Utf32CodeUnits(1);
         text.total_advance = Au(81);
-        text.glyphs.push(GlyphEntry::simple(id, Au(81)));
+        text.glyphs
+            .push(GlyphEntry::simple(GlyphId::new(id), Au(81)));
         ShapedTextSlicer::new(Arc::new(text))
             .slice_until_character_offset(Utf32CodeUnits(1), TrailingWhiteSpace::default(), false)
             .unwrap()
@@ -1007,13 +1006,13 @@ mod compact_lines {
         assert_eq!(line.total_advance(), Au(243));
         assert_eq!(line.character_count(), Utf32CodeUnits(3));
         assert_eq!(line.glyph_count(), 3);
-        assert_eq!(line.shaped_text.glyphs[1].id(), 7);
+        assert_eq!(line.shaped_text.glyphs[1].id(), GlyphId::new(7));
         let middle = Arc::get_mut(&mut runs[1]).unwrap();
         Arc::get_mut(&mut middle.shaped_text).unwrap().glyphs[0] = GlyphEntry::complex(0);
         assert!(ShapedTextSlice::compact_simple_line(&runs).is_none());
         runs[1] = part(8);
         Arc::get_mut(&mut runs[1]).unwrap().all_white_space = true;
         assert!(ShapedTextSlice::compact_simple_line(&runs).is_none());
-        assert_eq!(line.shaped_text.glyphs[1].id(), 7);
+        assert_eq!(line.shaped_text.glyphs[1].id(), GlyphId::new(7));
     }
 }

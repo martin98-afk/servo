@@ -2710,17 +2710,7 @@ impl UnshapedTextRun<'_> {
     }
 
     fn script_and_font_compatible(&self, script: Script, other_font: &Option<FontRef>) -> bool {
-        if self.script != script {
-            return false;
-        }
-
-        match (&self.font, other_font) {
-            (Some(font_a), Some(font_b)) => {
-                font_a == font_b || *font_a.identifier() == *font_b.identifier()
-            },
-            (None, None) => true,
-            _ => false,
-        }
+        self.script == script && self.font == *other_font
     }
 
     fn into_shaped_text_run(self, previous_advance: f32) -> Option<TextRun> {
@@ -2751,7 +2741,7 @@ impl UnshapedTextRun<'_> {
             .map(|glyph| {
                 let glyph_offset = glyph.offset().unwrap_or(Point2D::zero());
                 let glyph_and_position = GlyphAndPosition {
-                    id: glyph.id(),
+                    id: glyph.id().to_u32(),
                     point: Point2D::new(previous_advance + advance, glyph_offset.y.to_f32_px()),
                 };
 

@@ -5,6 +5,7 @@
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::{cmp, ptr};
 
 #[cfg(feature = "webgl_backtrace")]
@@ -2502,8 +2503,9 @@ impl CanvasContext for WebGLRenderingContext {
             sender,
         ));
         let (gl_data, alpha_mode) = receiver.recv().unwrap();
-        // GL pixel rows are bottom-up, needs y-flip before making snapshot
-        let mut data = gl_data.to_vec();
+        // GL pixel rows are bottom-up, needs y-flip before making snapshot.
+        // In single-process mode this reuses the uniquely owned buffer.
+        let mut data = Arc::unwrap_or_clone(gl_data.into_arc_vec());
         pixels::flip_y_rgba8_image_inplace(size, &mut data);
         Some(Snapshot::from_vec(
             size.cast(),
@@ -4956,13 +4958,8 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.10>
-    fn VertexAttrib1fv(
-        &self,
-        cx: &mut JSContext,
-        indx: u32,
-        v: Float32ArrayOrUnrestrictedFloatSequence,
-    ) {
-        self.vertex_attrib_fv(cx.no_gc(), indx, v, 1);
+    fn VertexAttrib1fv(&self, no_gc: &NoGC, indx: u32, v: Float32ArrayOrUnrestrictedFloatSequence) {
+        self.vertex_attrib_fv(no_gc, indx, v, 1);
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.10>
@@ -4971,13 +4968,8 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.10>
-    fn VertexAttrib2fv(
-        &self,
-        cx: &mut JSContext,
-        indx: u32,
-        v: Float32ArrayOrUnrestrictedFloatSequence,
-    ) {
-        self.vertex_attrib_fv(cx.no_gc(), indx, v, 2);
+    fn VertexAttrib2fv(&self, no_gc: &NoGC, indx: u32, v: Float32ArrayOrUnrestrictedFloatSequence) {
+        self.vertex_attrib_fv(no_gc, indx, v, 2);
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.10>
@@ -4986,13 +4978,8 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.10>
-    fn VertexAttrib3fv(
-        &self,
-        cx: &mut JSContext,
-        indx: u32,
-        v: Float32ArrayOrUnrestrictedFloatSequence,
-    ) {
-        self.vertex_attrib_fv(cx.no_gc(), indx, v, 3);
+    fn VertexAttrib3fv(&self, no_gc: &NoGC, indx: u32, v: Float32ArrayOrUnrestrictedFloatSequence) {
+        self.vertex_attrib_fv(no_gc, indx, v, 3);
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.10>
@@ -5001,13 +4988,8 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.10>
-    fn VertexAttrib4fv(
-        &self,
-        cx: &mut JSContext,
-        indx: u32,
-        v: Float32ArrayOrUnrestrictedFloatSequence,
-    ) {
-        self.vertex_attrib_fv(cx.no_gc(), indx, v, 4);
+    fn VertexAttrib4fv(&self, no_gc: &NoGC, indx: u32, v: Float32ArrayOrUnrestrictedFloatSequence) {
+        self.vertex_attrib_fv(no_gc, indx, v, 4);
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.10>

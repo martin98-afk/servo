@@ -311,7 +311,10 @@ impl Painter {
 
         // Use same texture upload method as Gecko with ANGLE:
         // https://searchfox.org/mozilla-central/source/gfx/webrender_bindings/src/bindings.rs#1215-1219
-        let upload_method = if webrender_gl.get_string(RENDERER).starts_with("ANGLE") {
+        let backend = webrender_gl.get_string(RENDERER);
+        // 软件后端直接写 CPU 纹理，避免为每次上传额外经过 PBO。
+        let software = backend.starts_with("Software WebRender");
+        let upload_method = if software || backend.starts_with("ANGLE") {
             UploadMethod::Immediate
         } else {
             UploadMethod::PixelBuffer(ONE_TIME_USAGE_HINT)
@@ -336,6 +339,11 @@ impl Painter {
         let chunk_pool = shared_pool(&paint.chunk_pool, webrender::ChunkPool::new);
 
         let mut options = webrender::WebRenderOptions::default();
+        if software {
+            // SWGL 支持延迟清屏，使用清屏指令让后端按实际访问的行兑现。
+            options.clear_caches_with_quads = false;
+            options.gpu_supports_fast_clears = true;
+        }
         if rendering_context.retains_back_buffer() {
             options.compositor_config = webrender::CompositorConfig::Draw {
                 max_partial_present_rects: 1,
@@ -354,7 +362,14 @@ impl Painter {
                 ..webrender::TextureCacheConfig::DEFAULT
             };
             options.upload_pbo_default_size = 64 * 1024;
-            options.picture_tile_size = Some(Size2D::new(256, 256));
+            // macOS 持久画布大多只更新一小段文字。保持单块像素上限，
+            // 将脏区的纵向粒度减半，其它表面仍沿用原有的正方形图块。
+            let tile = if cfg!(target_os = "macos") && rendering_context.retains_back_buffer() {
+                Size2D::new(512, 128)
+            } else {
+                Size2D::new(256, 256)
+            };
+            options.picture_tile_size = Some(tile);
         }
 
         let painter_id = PainterId::next();
