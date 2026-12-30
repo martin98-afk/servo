@@ -1,0 +1,47 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>控制台的对象预览不应执行网页访问器</title>
+<link rel="help" href="https://console.spec.whatwg.org/#printer">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+test(() => {
+    let calls = 0;
+    const value = {get x() { calls++; throw new Error("读取失败"); }};
+    value.self = value;
+    console.log(value);
+    console.warn("%o", value);
+    assert_equals(calls, 0);
+}, "记录循环对象和抛错访问器不读取属性值");
+
+test(() => {
+    let calls = 0;
+    const array = [];
+    Object.defineProperty(array, 0, {enumerable: true, get() { calls++; }});
+    console.debug(array);
+    assert_equals(calls, 0);
+}, "数组预览不触发下标访问器");
+
+test(() => {
+    let calls = 0;
+    const node = document.createElement("span");
+    node.toString = () => { calls++; return "element"; };
+    node.toJSON = () => { calls++; return {}; };
+    console.log(node);
+    assert_equals(calls, 0);
+}, "DOM 预览不调用网页的 toString 和 toJSON");
+
+test(() => {
+    let calls = 0;
+    const error = new Error("初始消息");
+    Object.defineProperty(error, "message", {get() { calls++; return "新消息"; }});
+    console.error(error);
+    assert_equals(calls, 0);
+}, "错误对象预览不调用自定义 message 访问器");
+
+test(() => {
+    let calls = 0;
+    console.table([{get cell() { calls++; return 42; }, ordinary: 1}]);
+    assert_equals(calls, 0);
+}, "表格展示不调用单元格的访问器");
+</script>

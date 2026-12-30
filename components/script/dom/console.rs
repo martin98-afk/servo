@@ -4,8 +4,9 @@
 
 use std::convert::TryFrom;
 use std::fmt::Write as _;
-use std::ptr::{self, NonNull};
-use std::slice;
+use std::ptr;
+#[cfg(feature = "devtools")]
+use std::ptr::NonNull;
 
 #[cfg(feature = "devtools")]
 use devtools_traits::{
@@ -20,7 +21,7 @@ use js::gc::RootedVec;
 use js::jsapi::{self, ESClass, Heap, PropertyDescriptor};
 #[cfg(feature = "devtools")]
 use js::jsapi::{JS_GetFunctionArity, SavedFrameSelfHosted};
-use js::jsval::{Int32Value, JSVal, ObjectValue, UndefinedValue};
+use js::jsval::{JSVal, ObjectValue, UndefinedValue};
 #[cfg(feature = "devtools")]
 use js::realm::CurrentRealm;
 #[cfg(feature = "devtools")]
@@ -30,17 +31,15 @@ use js::rust::wrappers2::{
     JS_ValueToFunction, MapEntries, MapSize,
 };
 use js::rust::wrappers2::{
-    GetBuiltinClass, JS_ClearPendingException, JS_Stringify, JS_ValueToSource,
+    GetBuiltinClass, JS_ClearPendingException, JS_GetOwnPropertyDescriptor, JS_ValueToSource,
 };
 #[cfg(feature = "devtools")]
 use js::rust::{CapturedJSStack, describe_scripted_caller, for_of};
-use js::rust::{HandleObject, HandleValue, IdVector, ToNumber, ToString};
-#[cfg(feature = "devtools")]
+use js::rust::{HandleObject, HandleValue, IdVector, ToNumber};
 use script_bindings::codegen::PrototypeList::proto_id_to_name;
 use script_bindings::conversions::get_dom_class;
 use script_bindings::js::{
-    GetPropertyKeys, JS_GetOwnPropertyDescriptorById, JS_GetPropertyById, JS_GetPrototype,
-    JS_IdToValue,
+    GetPropertyKeys, JS_GetOwnPropertyDescriptorById, JS_GetPrototype, JS_IdToValue,
 };
 
 use crate::dom::bindings::codegen::Bindings::ConsoleBinding::consoleMethods;
@@ -331,15 +330,7 @@ mod devtools {
     fn accessor_value_from_property_descriptor(descriptor: &PropertyDescriptor) -> DebuggerValue {
         // https://console.spec.whatwg.org/#printer
         // Objects with either generic JavaScript object formatting or optimally useful formatting applied.
-        let value = match (
-            descriptor.hasGetter_() && !descriptor.getter_.is_null(),
-            descriptor.hasSetter_() && !descriptor.setter_.is_null(),
-        ) {
-            (true, true) => "Getter/Setter",
-            (true, false) => "Getter",
-            (false, true) => "Setter",
-            (false, false) => "undefined",
-        };
+        let value = accessor_label(descriptor);
         DebuggerValue::StringValue(value.into())
     }
 
@@ -602,6 +593,18 @@ mod devtools {
     }
 }
 
+fn accessor_label(descriptor: &PropertyDescriptor) -> &'static str {
+    match (
+        descriptor.hasGetter_() && !descriptor.getter_.is_null(),
+        descriptor.hasSetter_() && !descriptor.setter_.is_null(),
+    ) {
+        (true, true) => "Getter/Setter",
+        (true, false) => "Getter",
+        (false, true) => "Setter",
+        (false, false) => "undefined",
+    }
+}
+
 #[expect(unsafe_code)]
 fn stringify_object_from_handle_value(
     cx: &mut JSContext,
@@ -612,6 +615,31 @@ fn stringify_object_from_handle_value(
     let mut object_class = ESClass::Other;
     if !unsafe { GetBuiltinClass(cx, obj.handle(), &mut object_class as *mut _) } {
         return DOMString::from_static("/* invalid */");
+    }
+    if object_class == ESClass::Error {
+        // 仅展示错误自身的消息，不调用网页覆盖的 message 或 toString。
+        rooted!(&in(cx) let mut desc = PropertyDescriptor::default());
+        let mut missing = false;
+        if !unsafe {
+            JS_GetOwnPropertyDescriptor(
+                cx,
+                obj.handle(),
+                c"message".as_ptr(),
+                desc.handle_mut(),
+                &mut missing,
+            )
+        } {
+            unsafe { JS_ClearPendingException(cx) };
+            return DOMString::from_static("Error");
+        }
+        if missing || !desc.hasValue_() || !desc.value_.is_string() {
+            return DOMString::from_static("Error");
+        }
+        rooted!(&in(cx) let message = desc.value_);
+        return DOMString::from(format!(
+            "Error: {}",
+            stringify_handle_value(cx, message.handle())
+        ));
     }
     let mut ids = IdVector::new(cx);
     if !GetPropertyKeys(
@@ -632,7 +660,7 @@ fn stringify_object_from_handle_value(
     }
 
     let mut explicit_keys = object_class == ESClass::Object;
-    let mut props = Vec::with_capacity(ids.len());
+    let mut props = Vec::with_capacity(ids.len().min(MAX_LOG_CHILDREN));
     for id in ids.iter().take(MAX_LOG_CHILDREN) {
         rooted!(&in(cx) let id = *id);
         rooted!(&in(cx) let mut desc = PropertyDescriptor::default());
@@ -648,9 +676,8 @@ fn stringify_object_from_handle_value(
             return DOMString::from_static("/* invalid */");
         }
 
-        rooted!(&in(cx) let mut property = UndefinedValue());
-        if !JS_GetPropertyById(cx, obj.handle(), id.handle(), property.handle_mut()) {
-            return DOMString::from_static("/* invalid */");
+        if is_none {
+            continue;
         }
 
         if !explicit_keys {
@@ -664,7 +691,13 @@ fn stringify_object_from_handle_value(
                 explicit_keys = false;
             }
         }
-        let value_string = stringify_handle_value_inner(cx, property.handle(), parents);
+        // 已有描述符，直接使用数据属性。再次取值会执行访问器并改变网页状态。
+        let value_string = if desc.hasValue_() {
+            rooted!(&in(cx) let property = desc.value_);
+            stringify_handle_value_inner(cx, property.handle(), parents)
+        } else {
+            DOMString::from_static(accessor_label(&desc))
+        };
         if explicit_keys {
             let key = if id.is_string() || id.is_symbol() || id.is_int() {
                 rooted!(&in(cx) let mut key_value = UndefinedValue());
@@ -735,56 +768,13 @@ pub(crate) fn stringify_handle_value(cx: &mut JSContext, message: HandleValue) -
 
 #[expect(unsafe_code)]
 fn maybe_stringify_dom_object(cx: &mut JSContext, value: HandleValue) -> Option<DOMString> {
-    // The standard object serialization is not effective for DOM objects,
-    // since their properties generally live on the prototype object.
-    // Instead, fall back to the output of JSON.stringify combined
-    // with the class name extracted from the output of toString().
+    // 使用绑定提供的接口名，不对网页 DOM 对象调用 toString 或 JSON.stringify。
     rooted!(&in(cx) let obj = value.to_object());
-    let is_dom_class = unsafe { get_dom_class(obj.get()).is_ok() };
-    if !is_dom_class {
-        return None;
-    }
-    rooted!(&in(cx) let class_name = unsafe { ToString(cx, value) });
-    let Some(class_name) = NonNull::new(class_name.get()) else {
-        return Some(DOMString::from_static(
-            "<error converting DOM object to string>",
-        ));
-    };
-    let class_name = unsafe { jsstr_to_string(cx, class_name) }
-        .replace("[object ", "")
-        .replace("]", "");
-    let mut repr = format!("{} ", class_name);
-    rooted!(&in(cx) let mut value = value.get());
-
-    #[expect(unsafe_code)]
-    unsafe extern "C" fn stringified(
-        string: *const u16,
-        len: u32,
-        data: *mut std::ffi::c_void,
-    ) -> bool {
-        let s = data as *mut String;
-        let string_chars = unsafe { slice::from_raw_parts(string, len as usize) };
-        unsafe { (*s).push_str(&String::from_utf16_lossy(string_chars)) };
-        true
-    }
-
-    rooted!(&in(cx) let space = Int32Value(2));
-    let stringify_result = unsafe {
-        JS_Stringify(
-            cx,
-            value.handle_mut(),
-            HandleObject::null(),
-            space.handle(),
-            Some(stringified),
-            &mut repr as *mut String as *mut _,
-        )
-    };
-    if !stringify_result {
-        return Some(DOMString::from_static(
-            "<error converting DOM object to string>",
-        ));
-    }
-    Some(repr.into())
+    let class = unsafe { get_dom_class(obj.get()).ok()? };
+    let interface_id = class.interface_chain[class.depth as usize];
+    Some(DOMString::from_static(proto_id_to_name(
+        interface_id as u16,
+    )))
 }
 
 /// Apply sprintf-style substitutions to console format arguments per the WHATWG Console spec.
@@ -1068,11 +1058,15 @@ fn for_each_own_property(
         }
         let key = stringify_handle_value(cx, key.handle()).to_string();
 
-        rooted!(&in(cx) let mut value = UndefinedValue());
-        // Note: this can run getters, which can throw.
-        if !JS_GetPropertyById(cx, obj, id.handle(), value.handle_mut()) {
+        rooted!(&in(cx) let mut desc = PropertyDescriptor::default());
+        let mut missing = false;
+        if !JS_GetOwnPropertyDescriptorById(cx, obj, id.handle(), desc.handle_mut(), &mut missing) {
             return false;
         }
+        if missing || !desc.hasValue_() {
+            continue;
+        }
+        rooted!(&in(cx) let value = desc.value_);
         f(cx, key, value.handle());
     }
     true
