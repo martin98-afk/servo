@@ -8,8 +8,8 @@ use app_units::Au;
 use euclid::default::{Point2D, Vector2D};
 use fonts_traits::SkrifaFont;
 use harfrust::{
-    Buffer, ClusterLevel, Feature, Language, Script, ShapeOptions, ShapePlan, ShapePlanKey,
-    ShaperFont, Tag,
+    Advances, Buffer, ClusterLevel, Feature, Language, NominalGlyphs, Script, ShapeOptions,
+    ShapePlan, ShapePlanKey, ShaperFont, Tag,
 };
 use read_fonts::types::GlyphId;
 
@@ -71,7 +71,7 @@ impl<'a> Iterator for ShapedGlyphIterator<'a> {
         };
 
         Some(ShapedGlyph {
-            glyph_id: glyph_info_i.glyph_id,
+            glyph_id: GlyphId::from(glyph_info_i.glyph_id),
             string_byte_offset: glyph_info_i.cluster as usize,
             advance: inline_advance,
             offset,
@@ -165,7 +165,7 @@ impl Shaper {
         } else {
             harfrust::Direction::LeftToRight
         };
-        let script_tag = Tag::from_u32(unicode_script_to_iso15924_tag(options.script));
+        let script_tag = unicode_script_to_iso15924_tag(options.script);
         let script = Script::from_iso15924_tag(script_tag);
         let language = match options.language_override {
             Some(language_override) => Language::from_tag(language_override),
@@ -197,7 +197,19 @@ impl Shaper {
         buffer.set_direction(direction);
         buffer.set_script(script);
         buffer.set_language(language);
-        buffer.push_str(text);
+
+        if font.needs_synthetic_small_caps(options.script) {
+            // When using synthetic small caps, we modify the text sent to the HarfRust buffer, but
+            // ensuring that when a character maps to multiple characters, all of the mapped
+            // characters have the same cluster index.
+            for (index, character) in text.char_indices() {
+                for uppercase_character in character.to_uppercase() {
+                    buffer.push(uppercase_character as u32, index as u32);
+                }
+            }
+        } else {
+            buffer.push_str(text);
+        }
 
         let font_funcs = FontFuncs { font };
         let shaper_font = ShaperFont::new(&self.skrifa_font)
@@ -248,16 +260,19 @@ struct FontFuncs<'a> {
 }
 
 impl harfrust::FontFuncs for FontFuncs<'_> {
-    /// Nominal character-to-glyph mapping callback.
-    fn nominal_glyph(&self, _font: &ShaperFont, c: u32) -> Option<GlyphId> {
-        self.font.glyph_index(char::from_u32(c)?).map(GlyphId::new)
+    fn nominal_glyph(&self, _font: &ShaperFont, codepoint: u32) -> Option<GlyphId> {
+        self.font.glyph_index(char::from_u32(codepoint)?)
     }
 
-    /// Horizontal advance callback.
-    ///
-    /// See "Metrics scaling" in the [trait-level docs](FontFuncs) for details
-    /// on what value this method should return.
-    fn glyph_h_advance(&self, _font: &ShaperFont, glyph: GlyphId) -> i32 {
-        Shaper::float_to_fixed(self.font.glyph_h_advance(glyph.to_u32()))
+    fn nominal_glyphs(&self, _font: &ShaperFont, glyphs: NominalGlyphs<'_>) -> usize {
+        self.font.nominal_glyphs(glyphs)
+    }
+
+    fn glyph_h_advance(&self, _font: &ShaperFont, glyph_id: GlyphId) -> i32 {
+        Shaper::float_to_fixed(self.font.glyph_h_advance(glyph_id))
+    }
+
+    fn glyph_h_advances(&self, _font: &ShaperFont, advances: Advances<'_>) {
+        self.font.glyph_h_advances(advances);
     }
 }

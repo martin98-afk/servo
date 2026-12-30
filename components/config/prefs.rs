@@ -75,6 +75,8 @@ pub fn set(preferences: Preferences) {
         "layout.css.ellipse-corners.enabled",
         preferences.layout_css_ellipse_corners_enabled
     );
+    // 保留本地容器查询单位支持。当前 Stylo 分支仍以此开关控制小型大写字母合成。
+    stylo_static_prefs::set_pref!("layout.css.font-synthesis.enabled", true);
     stylo_static_prefs::set_pref!(
         "layout.css.font-variations.enabled",
         preferences.layout_css_font_variations_enabled

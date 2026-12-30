@@ -134,9 +134,7 @@ use crate::dom_traversal::NodeAndStyleInfo;
 use crate::flow::float::{FloatBox, SequentialLayoutState};
 use crate::flow::inline::line::{LineItemLayout, LineMetrics, LineRelativeBlockOffset};
 use crate::flow::inline::shaping_queue::ShapingQueue;
-use crate::flow::inline::text_run::{
-    CaretPlaceholder, FontAndScriptInfo, TextRunItem, TextRunSegment,
-};
+use crate::flow::inline::text_run::{CaretPlaceholder, TextRunItem, TextRunSegment};
 use crate::flow::{
     BlockLevelBox, CollapsibleWithParentStartMargin, FloatSide, PlacementState,
     compute_inline_content_sizes_for_block_level_boxes, layout_block_level_child,
@@ -553,10 +551,10 @@ impl LineUnderConstruction {
 
         for item in self.line_items.iter_mut().rev() {
             let text_run = match item {
-                LineItem::InlineStartBoxPaddingBorderMargin(_) |
-                LineItem::InlineEndBoxPaddingBorderMargin(_) |
-                LineItem::Float(..) |
-                LineItem::AbsolutelyPositioned(..) => continue,
+                LineItem::InlineStartBoxPaddingBorderMargin(_)
+                | LineItem::InlineEndBoxPaddingBorderMargin(_)
+                | LineItem::Float(..)
+                | LineItem::AbsolutelyPositioned(..) => continue,
                 LineItem::Atomic(..) | LineItem::BlockLevel(..) => break,
                 LineItem::Tab {
                     conditionally_hangs,
@@ -797,8 +795,8 @@ impl LineBlockSizes {
             None => {
                 // This is the case mentioned above where there are multiple solutions.
                 // This code is putting the baseline roughly in the middle of the line.
-                let leading = self.resolve() -
-                    (self.content_area_size.ascent + self.content_area_size.descent);
+                let leading = self.resolve()
+                    - (self.content_area_size.ascent + self.content_area_size.descent);
                 LineRelativeBlockOffset::new(leading.scale_by(0.5) + self.content_area_size.ascent)
             },
         }
@@ -1155,8 +1153,8 @@ impl InlineFormattingContextLayout<'_> {
         if inline_box_state
             .base_fragment_info
             .flags
-            .contains(FragmentFlags::IS_BR_ELEMENT) &&
-            self.deferred_br_clear == Clear::None
+            .contains(FragmentFlags::IS_BR_ELEMENT)
+            && self.deferred_br_clear == Clear::None
         {
             self.deferred_br_clear = Clear::from_style_and_container_writing_mode(
                 &inline_box_state.base.style,
@@ -1384,8 +1382,8 @@ impl InlineFormattingContextLayout<'_> {
         }
 
         // If the line doesn't have any fragments, we don't need to add a containing fragment for it.
-        if fragments.is_empty() &&
-            self.positioning_context.len() == start_positioning_context_length
+        if fragments.is_empty()
+            && self.positioning_context.len() == start_positioning_context_length
         {
             return;
         }
@@ -1499,8 +1497,8 @@ impl InlineFormattingContextLayout<'_> {
         // line box."
         let text_indent = self.current_line.start_position.inline;
         let line_length = self.current_line.inline_position - hanging_white_space - text_indent;
-        let adjusted_line_start = line_start +
-            match text_align {
+        let adjusted_line_start = line_start
+            + match text_align {
                 TextAlign::Start => text_indent,
                 TextAlign::End => (available_space - line_length).max(text_indent),
                 TextAlign::Center => (available_space - line_length + text_indent)
@@ -1542,8 +1540,8 @@ impl InlineFormattingContextLayout<'_> {
             .expect("Tried to lay out a float with no sequential placement state!");
 
         let block_offset_from_containining_block_top = state
-            .current_block_position_including_margins() -
-            state.current_containing_block_offset();
+            .current_block_position_including_margins()
+            - state.current_containing_block_offset();
         float.fragment.logical_rect = state.place_float_fragment(
             &float.fragment.fragment,
             &float.fragment.logical_rect,
@@ -1686,8 +1684,8 @@ impl InlineFormattingContextLayout<'_> {
         if !can_break {
             // Even if we cannot break, adding content to this line might change its position.
             // In that case we need to redo our placement among floats.
-            if self.sequential_layout_state.is_some() &&
-                (inline_would_overflow || block_would_overflow)
+            if self.sequential_layout_state.is_some()
+                && (inline_would_overflow || block_would_overflow)
             {
                 let new_placement = self.place_line_among_floats(potential_line_size);
                 self.current_line
@@ -1710,8 +1708,8 @@ impl InlineFormattingContextLayout<'_> {
             // If we have a limited block size then we are wedging this line between floats.
             assert!(self.sequential_layout_state.is_some());
             let new_placement = self.place_line_among_floats(potential_line_size);
-            if new_placement.start_corner.block !=
-                self.current_line_block_start_considering_placement_among_floats()
+            if new_placement.start_corner.block
+                != self.current_line_block_start_considering_placement_among_floats()
             {
                 return true;
             } else {
@@ -1792,7 +1790,9 @@ impl InlineFormattingContextLayout<'_> {
         &mut self,
         slice: Arc<ShapedTextSlice>,
         text_run: &TextRun,
-        info: &FontAndScriptInfo,
+        font: FontRef,
+        bidi_level: Level,
+        orientation: TypesetOrientation,
         character_range: Range<Utf32CodeUnits>,
     ) {
         let mut block_contribution = LineBlockSizes::zero();
@@ -1810,7 +1810,7 @@ impl InlineFormattingContextLayout<'_> {
         // font from the font list or a fallback and should incorporate its block size into the block
         // size of the container.
         let typographic_mode = current_inline_container_state.style.typographic_mode();
-        let font_metrics = info.font_info.font.metrics(typographic_mode);
+        let font_metrics = font.metrics(typographic_mode);
         if current_inline_container_state
             .font_metrics
             .block_metrics_meaningfully_differ(font_metrics)
@@ -1847,24 +1847,35 @@ impl InlineFormattingContextLayout<'_> {
             segment_flags,
         );
 
-        self.push_text_item(slice, text_run, info, character_range);
+        self.push_text_item(
+            slice,
+            text_run,
+            font,
+            bidi_level,
+            orientation,
+            character_range,
+        );
     }
 
     fn push_text_item(
         &mut self,
         slice: Arc<ShapedTextSlice>,
         text_run: &TextRun,
-        info: &FontAndScriptInfo,
+        font: FontRef,
+        bidi_level: Level,
+        orientation: TypesetOrientation,
         character_range: Range<Utf32CodeUnits>,
     ) {
         let current_inline_box_identifier = self.current_inline_box_identifier();
         self.push_line_item_to_unbreakable_segment(LineItem::TextRun(
             current_inline_box_identifier,
             TextRunLineItem {
-                shaped_text_slice: Some(slice),
                 text_fragment_run_data: text_run.run_data.clone(),
+                font,
+                bidi_level,
+                orientation,
+                shaped_text_slice: Some(slice),
                 base_fragment_info: text_run.base_fragment_info,
-                info: info.clone(),
                 character_range_in_dom_node: character_range,
                 is_empty_for_text_cursor: false,
             },
@@ -1901,9 +1912,11 @@ impl InlineFormattingContextLayout<'_> {
                 shaped_text_slice: None,
                 text_fragment_run_data: caret_placeholder.run_data,
                 base_fragment_info: caret_placeholder.base_fragment_info,
-                info: FontAndScriptInfo::simple_for_font(font),
-                character_range_in_dom_node: caret_placeholder.character_index..
-                    caret_placeholder.character_index + Utf32CodeUnits(1),
+                font,
+                bidi_level: Level::ltr(),
+                orientation: TypesetOrientation::Horizontal,
+                character_range_in_dom_node: caret_placeholder.character_index
+                    ..caret_placeholder.character_index + Utf32CodeUnits(1),
                 is_empty_for_text_cursor: true,
             },
         ));
@@ -1985,11 +1998,11 @@ impl InlineFormattingContextLayout<'_> {
                 .current_line
                 .tentative_hanging_and_removable_white_space_advance();
         }
-        let inline = self.current_line.inline_position +
-            self.current_line_segment.inline_size +
-            self.cloneable_inline_box_pbm_size.end -
-            hanging_and_removable_whitespace -
-            self.current_line_segment.trailing_inline_box_start_size();
+        let inline = self.current_line.inline_position
+            + self.current_line_segment.inline_size
+            + self.cloneable_inline_box_pbm_size.end
+            - hanging_and_removable_whitespace
+            - self.current_line_segment.trailing_inline_box_start_size();
 
         LogicalVec2 {
             inline,
@@ -2112,13 +2125,13 @@ impl InlineFormattingContextLayout<'_> {
             if let LineItem::Float(_, float_item) = item {
                 self.place_float_line_item_for_commit_to_line(float_item, potential_line_length);
             }
-            if let LineItem::InlineStartBoxPaddingBorderMargin(state) = item &&
-                !state.writing_direction_reversed
+            if let LineItem::InlineStartBoxPaddingBorderMargin(state) = item
+                && !state.writing_direction_reversed
             {
                 state.leading_edge_on_current_line.set(true);
             }
-            if let LineItem::InlineEndBoxPaddingBorderMargin(state) = item &&
-                state.writing_direction_reversed
+            if let LineItem::InlineEndBoxPaddingBorderMargin(state) = item
+                && state.writing_direction_reversed
             {
                 state.leading_edge_on_current_line.set(true);
             }
@@ -2255,9 +2268,9 @@ impl InlineFormattingContext {
                         shaping_queue.flush();
                     }
                 },
-                InlineItem::OutOfFlowAbsolutelyPositionedBox(..) |
-                InlineItem::OutOfFlowFloatBox(_) |
-                InlineItem::BlockLevel { .. } => {},
+                InlineItem::OutOfFlowAbsolutelyPositionedBox(..)
+                | InlineItem::OutOfFlowFloatBox(_)
+                | InlineItem::BlockLevel { .. } => {},
             }
         }
 
@@ -2399,8 +2412,8 @@ impl InlineFormattingContext {
                             absolutely_positioned_box: positioned_box.clone(),
                             preceding_line_content_would_produce_phantom_line: layout
                                 .current_line
-                                .is_phantom() &&
-                                layout.current_line_segment.is_phantom(),
+                                .is_phantom()
+                                && layout.current_line_segment.is_phantom(),
                         },
                     ));
                 },
@@ -2485,18 +2498,18 @@ impl InlineFormattingContext {
                     .borrow()
                     .layout_style()
                     .padding_border_margin(containing_block_for_children);
-                pbm.padding.inline_start.is_zero() &&
-                    pbm.border.inline_start.is_zero() &&
-                    pbm.margin.inline_start.auto_is(Au::zero).is_zero()
+                pbm.padding.inline_start.is_zero()
+                    && pbm.border.inline_start.is_zero()
+                    && pbm.margin.inline_start.auto_is(Au::zero).is_zero()
             },
             InlineItem::EndInlineBox(inline_box) => {
                 let pbm = inline_box
                     .borrow()
                     .layout_style()
                     .padding_border_margin(containing_block_for_children);
-                pbm.padding.inline_end.is_zero() &&
-                    pbm.border.inline_end.is_zero() &&
-                    pbm.margin.inline_end.auto_is(Au::zero).is_zero()
+                pbm.padding.inline_end.is_zero()
+                    && pbm.border.inline_end.is_zero()
+                    && pbm.margin.inline_end.auto_is(Au::zero).is_zero()
             },
             InlineItem::TextRun(text_run) => {
                 let text_run = &*text_run.borrow();
@@ -2826,10 +2839,10 @@ impl InlineContainerState {
                 // <https://drafts.csswg.org/css2/#valdef-vertical-align-middle>
                 // "Align the vertical midpoint of the box with the baseline of the parent
                 // box plus half the x-height of the parent."
-                (child_block_size.content_area_size.ascent -
-                    child_block_size.content_area_size.descent -
-                    self.font_metrics.x_height) /
-                    2
+                (child_block_size.content_area_size.ascent
+                    - child_block_size.content_area_size.descent
+                    - self.font_metrics.x_height)
+                    / 2
             },
             AlignmentBaseline::TextBottom => {
                 // From <https://www.w3.org/TR/CSS2/visudet.html#propdef-vertical-align>
@@ -2866,21 +2879,21 @@ impl InlineContainerState {
             &self.font_metrics,
             &self.font_metrics,
         );
-        self.baseline_offset +
-            self.resolve_alignment_baseline_for_child(
+        self.baseline_offset
+            + self.resolve_alignment_baseline_for_child(
                 child_alignment_baseline,
                 child_baselines,
                 child_block_size,
-            ) +
-            match child_baseline_shift {
+            )
+            + match child_baseline_shift {
                 // `top` and `bottom are not actually relative to the baseline, but this value is unused
                 // in those cases.
                 // TODO: We should distinguish these from `baseline` in order to implement "aligned subtrees" properly.
                 // See https://drafts.csswg.org/css2/#aligned-subtree.
                 BaselineShift::Keyword(
-                    BaselineShiftKeyword::Top |
-                    BaselineShiftKeyword::Bottom |
-                    BaselineShiftKeyword::Center,
+                    BaselineShiftKeyword::Top
+                    | BaselineShiftKeyword::Bottom
+                    | BaselineShiftKeyword::Center,
                 ) => Au::zero(),
                 BaselineShift::Keyword(BaselineShiftKeyword::Sub) => {
                     block_size.resolve().scale_by(FONT_SUBSCRIPT_OFFSET_RATIO)
@@ -2941,8 +2954,8 @@ impl IndependentFormattingContext {
                 .layout_collected_children(layout.layout_context, &mut fragment);
         }
 
-        if layout.text_wrap_mode == TextWrapMode::Wrap &&
-            !layout
+        if layout.text_wrap_mode == TextWrapMode::Wrap
+            && !layout
                 .ifc
                 .previous_character_prevents_soft_wrap_opportunity(offset_in_text)
         {
@@ -3029,8 +3042,8 @@ impl IndependentFormattingContext {
             // Buttons don't synthesize their baseline from the line-under margin edge as usual.
             // Use the line-under content edge, matching Blink and WebKit.
             // See <https://github.com/w3c/csswg-drafts/issues/15105>.
-            block_size -
-                if is_line_inverted {
+            block_size
+                - if is_line_inverted {
                     pbm_sums.block_start
                 } else {
                     pbm_sums.block_end
@@ -3162,8 +3175,8 @@ impl FloatBox {
 
 fn place_pending_floats(ifc: &mut InlineFormattingContextLayout, line_items: &mut [LineItem]) {
     for item in line_items.iter_mut() {
-        if let LineItem::Float(_, float_line_item) = item &&
-            float_line_item.needs_placement
+        if let LineItem::Float(_, float_line_item) = item
+            && float_line_item.needs_placement
         {
             ifc.place_float_fragment(float_line_item);
         }
@@ -3384,9 +3397,9 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
             },
             InlineItem::Atomic(atomic, offset_in_text, _level) => {
                 let can_wrap = self.text_wrap_mode() == &TextWrapMode::Wrap;
-                if can_wrap &&
-                    self.had_content_yet_for_min_content &&
-                    !inline_formatting_context
+                if can_wrap
+                    && self.had_content_yet_for_min_content
+                    && !inline_formatting_context
                         .previous_character_prevents_soft_wrap_opportunity(*offset_in_text)
                 {
                     self.line_break_opportunity();
@@ -3397,8 +3410,8 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
                 let outer = self.outer_inline_content_sizes_of_float_or_atomic(&atomic.borrow());
                 self.current_line += outer;
 
-                if can_wrap &&
-                    !inline_formatting_context
+                if can_wrap
+                    && !inline_formatting_context
                         .next_character_prevents_soft_wrap_opportunity(*offset_in_text)
                 {
                     self.line_break_opportunity();
