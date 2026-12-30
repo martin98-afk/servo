@@ -729,8 +729,8 @@ impl GlobalScope {
 
     /// The closing of `otherPort`, if it is in a different global.
     /// <https://html.spec.whatwg.org/multipage/#disentangle>
-    pub(super) fn try_complete_disentanglement(&self, cx: &mut JSContext, port_id: MessagePortId) {
-        let dom_port = if let MessagePortState::Managed(_id, message_ports) =
+    pub(super) fn try_complete_disentanglement(&self, port_id: MessagePortId) {
+        if let MessagePortState::Managed(_id, message_ports) =
             &mut *self.message_port_state.borrow_mut()
         {
             if let Some(managed_port) = message_ports.get_mut(&port_id) {
@@ -742,7 +742,7 @@ impl GlobalScope {
                     .as_mut()
                     .expect("managed-port has no port-impl.");
                 port_impl.disentangle();
-                managed_port.dom_port.as_rooted()
+                managed_port.dom_port.disentangle();
             } else {
                 // Note: this, and the other return below,
                 // can happen if the port has already been transferred out of this global,
@@ -752,9 +752,6 @@ impl GlobalScope {
         } else {
             return;
         };
-
-        // Fire an event named close at otherPort.
-        dom_port.upcast().fire_event(cx, atom!("close"));
 
         let res = self.script_to_constellation_chan().send(
             ScriptToConstellationMessage::DisentanglePorts(port_id, None),
@@ -817,7 +814,7 @@ impl GlobalScope {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#disentangle>
-    pub(crate) fn disentangle_port(&self, cx: &mut JSContext, port: &MessagePort) {
+    pub(crate) fn disentangle_port(&self, _cx: &mut JSContext, port: &MessagePort) {
         let initiator_port = port.message_port_id();
         // Let otherPort be the MessagePort which initiatorPort was entangled with.
         let Some(other_port) = port.disentangle() else {
@@ -829,10 +826,9 @@ impl GlobalScope {
 
         // Disentangle initiatorPort and otherPort, so that they are no longer entangled or associated with each other.
         // Note: this is done in part here, and in part at the constellation(if otherPort is in another global).
-        let dom_port = if let MessagePortState::Managed(_id, message_ports) =
+        if let MessagePortState::Managed(_id, message_ports) =
             &mut *self.message_port_state.borrow_mut()
         {
-            let mut dom_port = None;
             for port_id in &[initiator_port, &other_port] {
                 match message_ports.get_mut(port_id) {
                     None => {
@@ -845,22 +841,11 @@ impl GlobalScope {
                             .expect("managed-port has no port-impl.");
                         managed_port.dom_port.disentangle();
                         port_impl.disentangle();
-
-                        if **port_id == other_port {
-                            dom_port = Some(managed_port.dom_port.as_rooted())
-                        }
                     },
                 }
             }
-            dom_port
         } else {
             panic!("disentangle_port called on a global not managing any ports.");
-        };
-
-        // Fire an event named close at `otherPort`.
-        // Note: done here if the port is managed by the same global as `initialPort`.
-        if let Some(dom_port) = dom_port {
-            dom_port.upcast().fire_event(cx, atom!("close"));
         }
 
         let chan = self.script_to_constellation_chan();
@@ -955,9 +940,6 @@ impl GlobalScope {
             }
             if dom_port.disentangled() {
                 // <https://html.spec.whatwg.org/multipage/#disentangle>
-                // Fire an event named close at otherPort.
-                dom_port.upcast().fire_event(cx, atom!("close"));
-
                 let res = self.script_to_constellation_chan().send(
                     ScriptToConstellationMessage::DisentanglePorts(*port_id, None),
                 );
@@ -986,36 +968,14 @@ impl GlobalScope {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#message-port-post-message-steps>
-    // Steps 6 and 7
-    pub(crate) fn post_messageport_msg(&self, port_id: MessagePortId, task: PortMessageTask) {
-        if let MessagePortState::Managed(_id, message_ports) =
-            &mut *self.message_port_state.borrow_mut()
-        {
-            let entangled_port = match message_ports.get_mut(&port_id) {
-                None => panic!("post_messageport_msg called on an unknown port."),
-                Some(managed_port) => {
-                    if let Some(port_impl) = managed_port.port_impl.as_mut() {
-                        port_impl.entangled_port_id()
-                    } else {
-                        panic!("managed-port has no port-impl.");
-                    }
-                },
-            };
-            if let Some(entangled_id) = entangled_port {
-                // Step 7
-                let this = Trusted::new(self);
-                self.task_manager()
-                    .port_message_queue()
-                    .queue(task!(post_message: move |cx| {
-                        let global = this.root();
-                        // Note: we do this in a task, as this will ensure the global and constellation
-                        // are aware of any transfer that might still take place in the current task.
-                        global.route_task_to_port(cx, entangled_id, task);
-                    }));
-            }
-        } else {
-            warn!("post_messageport_msg called on a global not managing any ports.");
-        }
+    /// 步骤 7。直接向序列化之前确定的目标排队，不再回查可能已经转移的源端口。
+    pub(crate) fn post_messageport_msg(&self, target_id: MessagePortId, task: PortMessageTask) {
+        let this = Trusted::new(self);
+        self.task_manager()
+            .port_message_queue()
+            .queue(task!(post_message: move |cx| {
+                this.root().route_task_to_port(cx, target_id, task);
+            }));
     }
 
     /// If we don't know about the port,
@@ -1243,7 +1203,7 @@ impl GlobalScope {
         // Note: we are in the task, and running the relevant steps.
 
         // Let finalTargetPort be the MessagePort in whose port message queue the task now finds itself.
-        if let Some((dom_port, PortMessageTask { origin, data })) = should_dispatch {
+        if let Some((dom_port, PortMessageTask { data })) = should_dispatch {
             // Let messageEventTarget be finalTargetPort's message event target.
             let message_event_target = dom_port.upcast();
 
@@ -1257,9 +1217,6 @@ impl GlobalScope {
             let mut realm = enter_auto_realm(cx, self);
             let cx = &mut realm.current_realm();
 
-            // Note: this is necessary, on top of entering the realm above,
-            // for the call to `GlobalScope::incumbent`,
-            // in `MessagePort::post_message_impl` to succeed.
             run_a_script::<DomTypeHolder, _, _>(cx, self, |cx| {
                 // Let deserializeRecord be StructuredDeserializeWithTransfer(serializeWithTransferResult, targetRealm).
                 // Let newPorts be a new frozen array
@@ -1297,7 +1254,7 @@ impl GlobalScope {
                             message_event_target,
                             self,
                             message_clone.handle(),
-                            Some(origin.ascii_serialization()),
+                            None,
                             None,
                             ports,
                         );

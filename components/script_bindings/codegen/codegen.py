@@ -2217,10 +2217,11 @@ class AttrDefiner(PropertyDefiner):
         self.crossorigin = crossorigin
 
         if (
-            not static
+            # 普通接口在原型上定义标签，命名空间直接在对象自身定义。
+            static == descriptor.interface.isNamespace()
             and not unforgeable
             and not crossorigin
-            and not (descriptor.interface.isNamespace() or descriptor.interface.isCallback())
+            and not descriptor.interface.isCallback()
         ):
             self.regular.append(
                 {

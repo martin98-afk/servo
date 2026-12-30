@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
 
 use dom_struct::dom_struct;
@@ -41,7 +41,7 @@ pub(crate) struct MessagePort {
     #[no_trace]
     message_port_id: MessagePortId,
     #[no_trace]
-    entangled_port: RefCell<Option<MessagePortId>>,
+    entangled_port: Cell<Option<MessagePortId>>,
     detached: Cell<bool>,
 }
 
@@ -49,7 +49,7 @@ impl MessagePort {
     fn new_inherited(message_port_id: MessagePortId) -> MessagePort {
         MessagePort {
             eventtarget: EventTarget::new_inherited(),
-            entangled_port: RefCell::new(None),
+            entangled_port: Cell::new(None),
             detached: Cell::new(false),
             message_port_id,
         }
@@ -78,7 +78,7 @@ impl MessagePort {
                 message_port_id: transferred_port,
                 eventtarget: EventTarget::new_inherited(),
                 detached: Cell::new(false),
-                entangled_port: RefCell::new(entangled_port),
+                entangled_port: Cell::new(entangled_port),
             }),
             owner,
         )
@@ -86,21 +86,19 @@ impl MessagePort {
 
     /// <https://html.spec.whatwg.org/multipage/#entangle>
     pub(crate) fn entangle(&self, other_id: MessagePortId) {
-        *self.entangled_port.borrow_mut() = Some(other_id);
+        self.entangled_port.set(Some(other_id));
     }
 
     /// <https://html.spec.whatwg.org/multipage/#disentangle>
     pub(crate) fn disentangle(&self) -> Option<MessagePortId> {
         // Disentangle initiatorPort and otherPort, so that they are no longer entangled or associated with each other.
         // Note: called from `disentangle_port` in the global, where the rest happens.
-        self.entangled_port.borrow_mut().take()
+        self.entangled_port.take()
     }
 
-    /// Has the port been disentangled?
-    /// Used when starting the port to fire the `close` event,
-    /// to cover the case of a disentanglement while in transfer.
+    /// 端口转移期间也可能解除关联。
     pub(crate) fn disentangled(&self) -> bool {
-        self.entangled_port.borrow().is_none()
+        self.entangled_port.get().is_none()
     }
 
     pub(crate) fn message_port_id(&self) -> &MessagePortId {
@@ -125,13 +123,9 @@ impl MessagePort {
         message: HandleValue,
         transfer: CustomAutoRooterGuard<Vec<*mut JSObject>>,
     ) -> ErrorResult {
-        if self.detached.get() {
-            return Ok(());
-        }
-
-        // Step 1 is the transfer argument.
-
-        let target_port = self.entangled_port.borrow();
+        // 序列化可执行网页的 getter，期间源端口可能关闭或转移。
+        // 在调用网页代码之前保存目标标识，不能跨越此调用持有借用。
+        let target_port = self.entangled_port.get();
 
         // Step 3
         let mut doomed = false;
@@ -140,8 +134,8 @@ impl MessagePort {
             .iter()
             .filter_map(|&obj| unsafe { root_from_object::<MessagePort>(cx, obj).ok() });
         for port in ports {
-            // Step 2
-            if port.message_port_id() == self.message_port_id() {
+            // 步骤 2 检查对象自身。转移后的新对象会复用端口标识。
+            if std::ptr::eq(&*port, self) {
                 return Err(Error::DataClone(None));
             }
 
@@ -156,27 +150,11 @@ impl MessagePort {
         // Step 5
         let data = structuredclone::write(cx, message, Some(transfer))?;
 
-        if doomed {
-            // TODO: The spec says to optionally report such a case to a dev console.
-            return Ok(());
+        // 步骤 6 和 7。即使没有接收端，也必须先完成序列化和转移。
+        if let Some(target_id) = target_port.filter(|_| !doomed) {
+            self.global()
+                .post_messageport_msg(target_id, PortMessageTask { data });
         }
-
-        // Step 6, done in MessagePortImpl.
-
-        let incumbent = match GlobalScope::incumbent() {
-            None => unreachable!("postMessage called with no incumbent global"),
-            Some(incumbent) => incumbent,
-        };
-
-        // Step 7
-        let task = PortMessageTask {
-            origin: incumbent.origin().immutable().clone(),
-            data,
-        };
-
-        // Have the global proxy this call to the corresponding MessagePortImpl.
-        self.global()
-            .post_messageport_msg(*self.message_port_id(), task);
         Ok(())
     }
 
@@ -231,7 +209,7 @@ impl MessagePort {
             .expect("Setting the message value should not fail.");
 
         // Let targetPort be the port with which port is entangled, if any; otherwise let it be null.
-        // Done in `global.post_messageport_msg`.
+        // 由 post_message_impl 在序列化前保存目标。
 
         // Let options be «[ "transfer" → « » ]».
         auto_root!(&in(cx) let transfer = Vec::<*mut JSObject>::new());
@@ -261,6 +239,8 @@ impl Transferable for MessagePort {
         }
 
         self.detached.set(true);
+        // 连接由转移后的端口接管，旧包装对象不再拥有它。
+        self.disentangle();
         let id = self.message_port_id();
 
         // 1. Run local transfer logic, and return the object to be transferred.
@@ -300,9 +280,6 @@ impl MessagePortMethods<crate::DomTypeHolder> for MessagePort {
         message: HandleValue,
         transfer: CustomAutoRooterGuard<Vec<*mut JSObject>>,
     ) -> ErrorResult {
-        if self.detached.get() {
-            return Ok(());
-        }
         self.post_message_impl(cx, message, transfer)
     }
 
@@ -313,9 +290,6 @@ impl MessagePortMethods<crate::DomTypeHolder> for MessagePort {
         message: HandleValue,
         options: &StructuredSerializeOptions,
     ) -> ErrorResult {
-        if self.detached.get() {
-            return Ok(());
-        }
         auto_root!(&in(cx) let guard =
             options
                 .transfer
@@ -336,7 +310,9 @@ impl MessagePortMethods<crate::DomTypeHolder> for MessagePort {
     /// <https://html.spec.whatwg.org/multipage/#dom-messageport-close>
     fn Close(&self, cx: &mut JSContext) {
         // Set this's [[Detached]] internal slot value to true.
-        self.detached.set(true);
+        if self.detached.replace(true) {
+            return;
+        }
 
         let global = self.global();
         global.close_message_port(self.message_port_id());
@@ -347,9 +323,6 @@ impl MessagePortMethods<crate::DomTypeHolder> for MessagePort {
 
     /// <https://html.spec.whatwg.org/multipage/#handler-messageport-onmessage>
     fn GetOnmessage(&self, cx: &mut JSContext) -> Option<RootedCallback<EventHandlerNonNull>> {
-        if self.detached.get() {
-            return None;
-        }
         let eventtarget = self.upcast::<EventTarget>();
         eventtarget.get_event_handler_common(cx, "message")
     }
@@ -360,17 +333,11 @@ impl MessagePortMethods<crate::DomTypeHolder> for MessagePort {
         cx: &mut JSContext,
         listener: Option<RootedCallback<EventHandlerNonNull>>,
     ) {
-        if self.detached.get() {
-            return;
-        }
         self.set_onmessage(cx, listener);
-        // Note: we cannot use the event_handler macro, due to the need to start the port.
-        self.global().start_message_port(cx, self.message_port_id());
+        // 即使首次赋值为 null 也会启动队列，已关闭的端口由 Start 忽略。
+        self.Start(cx);
     }
 
     // <https://html.spec.whatwg.org/multipage/#handler-messageport-onmessageerror>
     event_handler!(messageerror, GetOnmessageerror, SetOnmessageerror);
-
-    // <https://html.spec.whatwg.org/multipage/#handler-messageport-onclose>
-    event_handler!(close, GetOnclose, SetOnclose);
 }

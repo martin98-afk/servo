@@ -1,0 +1,33 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>跨站转移端口时的消息来源</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/web-messaging.html#message-port-post-message-steps">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+promise_test(async t => {
+    const frame = document.createElement("iframe");
+    const child = new URL("//{{hosts[alt][]}}:{{ports[http][0]}}/_mozilla/webmessaging/resources/port-origin.html", location.href);
+    const loaded = new Promise(resolve => { frame.onload = resolve; });
+    frame.src = child;
+    document.body.appendChild(frame);
+    const {port1, port2} = new MessageChannel();
+    t.add_cleanup(() => {
+        port1.close();
+        frame.remove();
+    });
+    await loaded;
+    const response = new Promise(resolve => { port1.onmessage = resolve; });
+    frame.contentWindow.postMessage("wrong", location.origin);
+    frame.contentWindow.postMessage("right", child.origin, [port2]);
+    port1.postMessage("ping");
+    const e = await response;
+    assert_array_equals(e.data.received, ["right"]);
+    assert_equals(e.data.windowOrigin, location.origin);
+    assert_equals(e.data.value, "ping");
+    assert_equals(e.data.portOrigin, "");
+    assert_equals(e.origin, "");
+    assert_equals(e.source, null);
+}, "窗口验证目标来源，端口消息双向使用空来源");
+</script>

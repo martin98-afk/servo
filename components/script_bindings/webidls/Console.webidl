@@ -4,7 +4,7 @@
 
 // https://console.spec.whatwg.org/
 
-[ClassString="Console",
+[ProtoObjectHack,
  Exposed=*]
 namespace console {
   // Logging

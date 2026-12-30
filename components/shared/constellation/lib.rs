@@ -38,7 +38,7 @@ use servo_base::id::{
 };
 use servo_canvas_traits::webgl::GenericSender;
 use servo_config::prefs::PrefValue;
-use servo_url::{ImmutableOrigin, ServoUrl};
+use servo_url::ServoUrl;
 pub use sharedworker::*;
 pub use structured_data::*;
 use strum::IntoStaticStr;
@@ -239,8 +239,6 @@ impl SessionHistoryTraversalRequest {
 /// A task on the <https://html.spec.whatwg.org/multipage/#port-message-queue>
 #[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct PortMessageTask {
-    /// The origin of this task.
-    pub origin: ImmutableOrigin,
     /// A data-holder for serialized data and transferred objects.
     pub data: StructuredSerializedData,
 }

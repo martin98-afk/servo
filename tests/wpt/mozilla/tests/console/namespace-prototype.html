@@ -1,0 +1,17 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Web IDL 命名空间的原型链</title>
+<link rel="help" href="https://webidl.spec.whatwg.org/#es-namespaces">
+<link rel="help" href="https://console.spec.whatwg.org/#console-namespace">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+test(() => {
+    assert_equals(Object.getPrototypeOf(CSS), Object.prototype);
+}, "CSS 命名空间直接继承 Object.prototype");
+test(() => {
+    const prototype = Object.getPrototypeOf(console);
+    assert_not_equals(prototype, Object.prototype);
+    assert_equals(Object.getPrototypeOf(prototype), Object.prototype);
+}, "console 保留规范要求的中间原型");
+</script>

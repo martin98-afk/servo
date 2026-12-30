@@ -1,0 +1,20 @@
+<!doctype html>
+<meta charset="utf-8">
+<script>
+const received = [];
+onmessage = e => {
+    if (e.source !== parent) return;
+    received.push(e.data);
+    const port = e.ports[0];
+    if (!port) return;
+    port.onmessage = event => {
+        port.postMessage({
+            received,
+            windowOrigin: e.origin,
+            portOrigin: event.origin,
+            value: event.data
+        });
+        port.close();
+    };
+};
+</script>

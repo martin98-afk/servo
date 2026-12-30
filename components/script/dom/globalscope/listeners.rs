@@ -227,9 +227,9 @@ impl MessageListener {
             MessagePortMsg::CompleteDisentanglement(port_id) => {
                 let context = self.context.clone();
                 self.task_source
-                    .queue(task!(try_complete_disentanglement: move |cx| {
+                    .queue(task!(try_complete_disentanglement: move |_cx| {
                         let global = context.root();
-                        global.try_complete_disentanglement(cx, port_id);
+                        global.try_complete_disentanglement(port_id);
                     }));
             },
             MessagePortMsg::NewTask(port_id, task) => {
