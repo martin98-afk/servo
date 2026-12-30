@@ -1628,7 +1628,7 @@ impl DocumentEventHandler {
         let mut dispatch_button_event = |event_name: Atom, click_count: usize| {
             let mouse_event = MouseEvent::for_platform_button_event(
                 cx,
-                event_name,
+                event_name.clone(),
                 event,
                 input_event.pressed_mouse_buttons,
                 &self.window,
@@ -1636,8 +1636,18 @@ impl DocumentEventHandler {
                 input_event.active_keyboard_modifiers,
                 click_count,
             );
-            let event = mouse_event.upcast::<Event>();
-            event.dispatch(cx, element.upcast(), false);
+            // 鼠标的 click 和 auxclick 需要沿用触发它们的指针信息。
+            // dblclick 保持 MouseEvent，触屏兼容事件不能当作鼠标指针。
+            let pointer_event;
+            let event = if !input_event.is_compatibility_event_for_touch() &&
+                matches!(&*event_name, "click" | "auxclick")
+            {
+                pointer_event = mouse_event.to_pointer_event(cx, event_name);
+                pointer_event.upcast::<Event>()
+            } else {
+                mouse_event.upcast::<Event>()
+            };
+            event.fire(cx, element.upcast());
             event.flags()
         };
 

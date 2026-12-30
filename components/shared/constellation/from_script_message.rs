@@ -33,6 +33,7 @@ use profile_traits::{mem, time as profile_time};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use servo_base::Epoch;
+use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::generic_channel::{GenericCallback, GenericReceiver, GenericSender, SendResult};
 use servo_base::id::{
     BroadcastChannelRouterId, BrowsingContextId, HistoryStateId, MessagePortId,
@@ -764,6 +765,8 @@ pub enum ScriptToConstellationMessage {
         UntypedSize2D<u64>,
         GenericSender<Option<(GenericSender<CanvasMsg>, CanvasId)>>,
     ),
+    /// 由协调线程根据发送文档确定接收范围。
+    UpdateUserActivation(UserActivationUpdate),
     /// Notifies the constellation that this pipeline is requesting focus.
     ///
     /// When this message is sent, the sender pipeline has already its local
@@ -990,6 +993,15 @@ pub fn determine_the_origin(
 pub enum SequentialFocusDirection {
     Forward,
     Backward,
+}
+
+/// 按原始事件时刻同步跨脚本线程的用户激活，接收时不重置有效期。
+#[derive(Clone, Copy, Deserialize, Serialize)]
+pub enum UserActivationUpdate {
+    /// 将真实输入通知给祖先窗口。
+    Notify(CrossProcessInstant),
+    /// 消耗同一顶层浏览上下文内所有窗口的瞬时激活。
+    Consume(CrossProcessInstant),
 }
 
 /// The type of focus operation to do on a remote document.

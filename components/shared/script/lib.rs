@@ -52,7 +52,7 @@ use servo_config::prefs::PrefValue;
 use servo_constellation_traits::{
     KeyboardScroll, LoadData, NavigationHistoryBehavior, PaintMetricEvent, RemoteFocusOperation,
     ScriptToConstellationSender, ScrollStateUpdate, ServiceWorkerState, StructuredSerializedData,
-    TargetSnapshotParams, WindowSizeType,
+    TargetSnapshotParams, UserActivationUpdate, WindowSizeType,
 };
 use servo_url::{ImmutableOrigin, OriginSnapshot, ServoUrl};
 use storage_traits::StorageThreads;
@@ -260,6 +260,8 @@ pub enum ScriptThreadMessage {
     UpdateHistoryState(PipelineId, Option<HistoryStateId>, ServoUrl),
     /// Removes inaccesible history states.
     RemoveHistoryStates(PipelineId, Vec<HistoryStateId>),
+    /// 只更新指定文档，不能从接收端再次向子树广播。
+    UpdateUserActivation(PipelineId, UserActivationUpdate),
     /// Focus a `Document` as part of the focusing steps which focuses all parent `Document`s of a
     /// newly focused `<iframe>`. Note that this is not used for the `Document` and `Element` that
     /// is gaining focus as that is handled locally in the originating `ScriptThread`.

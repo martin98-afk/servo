@@ -1923,6 +1923,12 @@ impl ScriptThread {
             ScriptThreadMessage::UnfocusDocumentAsPartOfFocusingSteps(pipeline_id, sequence) => {
                 self.handle_unfocus_document_as_part_of_focusing_steps(cx, pipeline_id, sequence);
             },
+            ScriptThreadMessage::UpdateUserActivation(pipeline_id, update) => {
+                let document = self.documents.borrow().find_document(pipeline_id);
+                if let Some(document) = document.filter(|doc| doc.is_fully_active()) {
+                    document.window().apply_user_activation_update(update);
+                }
+            },
             ScriptThreadMessage::FocusDocument(pipeline_id, remote_focus_operation) => {
                 self.handle_focus_document(cx, pipeline_id, remote_focus_operation);
             },

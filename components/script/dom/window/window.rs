@@ -93,7 +93,7 @@ use servo_canvas_traits::webgl::WebGLChan;
 use servo_config::pref;
 use servo_constellation_traits::{
     LoadData, LoadOrigin, ScreenshotReadinessResponse, ScriptToConstellationMessage,
-    ScriptToConstellationSender, StructuredSerializedData, WindowSizeType,
+    ScriptToConstellationSender, StructuredSerializedData, UserActivationUpdate, WindowSizeType,
 };
 use servo_geometry::DeviceIndependentIntRect;
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
@@ -511,6 +511,9 @@ pub(crate) struct Window {
     /// <https://html.spec.whatwg.org/multipage/#last-activation-timestamp>
     #[no_trace]
     last_activation_timestamp: Cell<UserActivationTimestamp>,
+    /// 跨线程消息可能晚于本地消费或下一次输入到达。
+    #[no_trace]
+    last_activation_update: Cell<Option<CrossProcessInstant>>,
 
     /// A flag to indicate whether the developer tools has requested
     /// live updates from the window.
@@ -3951,8 +3954,32 @@ impl Window {
         self.navigation_start.get()
     }
 
-    pub(crate) fn set_last_activation_timestamp(&self, time: UserActivationTimestamp) {
-        self.last_activation_timestamp.set(time);
+    pub(crate) fn apply_user_activation_update(&self, update: UserActivationUpdate) {
+        let time = match update {
+            UserActivationUpdate::Notify(time) | UserActivationUpdate::Consume(time) => time,
+        };
+        if self
+            .last_activation_update
+            .get()
+            .is_some_and(|last| last >= time)
+        {
+            return;
+        }
+        self.last_activation_update.set(Some(time));
+        match update {
+            UserActivationUpdate::Notify(_) => {
+                self.last_activation_timestamp
+                    .set(UserActivationTimestamp::TimeStamp(time));
+                self.notify_the_close_watcher_manager_about_user_activation();
+            },
+            UserActivationUpdate::Consume(_) => {
+                if self.last_activation_timestamp.get() != UserActivationTimestamp::PositiveInfinity
+                {
+                    self.last_activation_timestamp
+                        .set(UserActivationTimestamp::NegativeInfinity);
+                }
+            },
+        }
     }
 
     pub(crate) fn set_last_history_action_activation_timestamp(
@@ -4219,16 +4246,9 @@ impl Window {
         // > When the current high resolution time given W is greater than or equal to the last activation timestamp in W, and less than the last activation
         // > timestamp in W plus the transient activation duration, then W is said to have transient activation.
         let current_time = CrossProcessInstant::now();
-        UserActivationTimestamp::TimeStamp(current_time) >= self.last_activation_timestamp.get() &&
-            UserActivationTimestamp::TimeStamp(current_time) <
-                self.last_activation_timestamp.get() +
-                    pref!(dom_transient_activation_duration_ms)
-    }
-
-    pub(crate) fn consume_last_activation_timestamp(&self) {
-        if self.last_activation_timestamp.get() != UserActivationTimestamp::PositiveInfinity {
-            self.set_last_activation_timestamp(UserActivationTimestamp::NegativeInfinity);
-        }
+        UserActivationTimestamp::TimeStamp(current_time) >= self.last_activation_timestamp.get()
+            && UserActivationTimestamp::TimeStamp(current_time)
+                < self.last_activation_timestamp.get() + pref!(dom_transient_activation_duration_ms)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#consume-user-activation>
@@ -4239,26 +4259,16 @@ impl Window {
             return;
         }
 
-        // Step 2.
-        // > Let top be W's navigable's top-level traversable.
-        // TODO: This wouldn't work if top level document is in another ScriptThread.
-        let Some(top_level_document) = self.top_level_document_if_local() else {
-            return;
-        };
-
-        // Step 3.
-        // > Let navigables be the inclusive descendant navigables of top's active document.
-        // Step 4.
-        // > Let windows be the list of Window objects constructed by taking the active window of each item in navigables.
-        // Step 5.
-        // > For each window in windows, if window's last activation timestamp is not positive infinity, then set window's last activation timestamp to negative infinity.
-        // TODO: this would not work for disimilar origin descendant, since we doesn't store the document in this script thread.
-        top_level_document
-            .window()
-            .consume_last_activation_timestamp();
-        for document in LocalDescendantNavigablesIterator::new(&top_level_document) {
-            document.window().consume_last_activation_timestamp();
+        // 先同步消费本线程可见的窗口。若顶层文档位于远端，至少要立即消费当前窗口。
+        let update = UserActivationUpdate::Consume(CrossProcessInstant::now());
+        self.apply_user_activation_update(update);
+        if let Some(top) = self.top_level_document_if_local() {
+            top.window().apply_user_activation_update(update);
+            for document in LocalDescendantNavigablesIterator::new(&top) {
+                document.window().apply_user_activation_update(update);
+            }
         }
+        self.send_to_constellation(ScriptToConstellationMessage::UpdateUserActivation(update));
     }
 
     /// <https://html.spec.whatwg.org/multipage/#consume-history-action-user-activation>
@@ -4424,6 +4434,7 @@ impl Window {
             has_changed_visual_viewport_dimension: Default::default(),
             pending_media_query_evaluation: Default::default(),
             last_activation_timestamp: Cell::new(UserActivationTimestamp::PositiveInfinity),
+            last_activation_update: Cell::new(None),
             devtools_wants_updates: Default::default(),
             has_dispatched_scroll_event: Cell::new(false),
             has_dispatched_input_event: Cell::new(false),

@@ -321,7 +321,7 @@ impl MouseEvent {
 
     /// Create a PointerEvent from this MouseEvent.
     /// <https://w3c.github.io/pointerevents/#the-primary-pointer>
-    /// For mouse, the pointer ID is always -1, and is_primary is always true.
+    /// 鼠标沿用 PointerId::Mouse，非指针设备才使用 -1。
     pub(crate) fn to_pointer_event(
         &self,
         cx: &mut JSContext,
@@ -339,7 +339,8 @@ impl MouseEvent {
             0.0
         };
 
-        let button = if is_pointer_down || is_pointer_up {
+        let is_click = matches!(&*event_type, "click" | "auxclick");
+        let button = if is_pointer_down || is_pointer_up || is_click {
             self.button.get()
         } else {
             MouseButton::None
@@ -369,7 +370,7 @@ impl MouseEvent {
             self.buttons.get(),
             self.GetRelatedTarget().as_deref(),
             self.point_in_target.get(),
-            PointerId::Mouse as i32, // Mouse pointer ID is always -1
+            PointerId::Mouse as i32,
             1,                       // width
             1,                       // height
             pressure,
@@ -395,7 +396,7 @@ impl MouseEvent {
 
     /// Create a PointerEvent for hover events (pointerover, pointerenter, pointerout, pointerleave).
     /// <https://w3c.github.io/pointerevents/#the-primary-pointer>
-    /// For mouse, the pointer ID is always -1, and is_primary is always true.
+    /// 鼠标沿用 PointerId::Mouse，非指针设备才使用 -1。
     pub(crate) fn to_pointer_hover_event(
         &self,
         cx: &mut JSContext,
@@ -431,7 +432,7 @@ impl MouseEvent {
             self.buttons.get(),
             self.GetRelatedTarget().as_deref(),
             self.point_in_target.get(),
-            PointerId::Mouse as i32, // Mouse pointer ID is always -1
+            PointerId::Mouse as i32,
             1,                       // width
             1,                       // height
             0.0,                     // pressure: 0.0 for hover events

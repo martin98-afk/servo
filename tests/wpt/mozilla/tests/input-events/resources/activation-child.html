@@ -1,0 +1,20 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>button { position: fixed; inset: 0; width: 100%; height: 100%; }</style>
+<button>测试点击</button>
+<script>
+const button = document.querySelector("button");
+let downId;
+button.onpointerdown = event => downId = event.pointerId;
+button.onclick = event => parent.postMessage({
+    trusted: event.isTrusted,
+    active: navigator.userActivation.isActive,
+    pointer: event instanceof PointerEvent,
+    pointerType: event.pointerType,
+    clickId: event.pointerId,
+    downId,
+    button: event.button,
+}, "*");
+button.dispatchEvent(new MouseEvent("mousedown", {bubbles: true}));
+button.click();
+</script>

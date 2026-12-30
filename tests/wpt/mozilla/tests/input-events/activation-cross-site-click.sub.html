@@ -1,0 +1,48 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>跨站子框架的鼠标点击与用户激活</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/interaction.html#activation-notification">
+<link rel="help" href="https://www.w3.org/TR/pointerevents3/#the-click-auxclick-and-contextmenu-events">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="/resources/testdriver.js"></script>
+<script src="/resources/testdriver-vendor.js"></script>
+<body>
+<script>
+promise_test(async t => {
+    const frame = document.createElement("iframe");
+    const child = new URL("//{{hosts[alt][]}}:{{ports[http][0]}}/_mozilla/input-events/resources/activation-child.html", location.href);
+    function report() {
+        return new Promise(resolve => {
+            function receive(event) {
+                if (event.source !== frame.contentWindow || event.origin !== child.origin) return;
+                window.removeEventListener("message", receive);
+                resolve([event.data, navigator.userActivation.isActive]);
+            }
+            window.addEventListener("message", receive);
+            t.add_cleanup(() => window.removeEventListener("message", receive));
+        });
+    }
+    const synthetic = report();
+    frame.src = child;
+    document.body.appendChild(frame);
+    t.add_cleanup(() => frame.remove());
+    const [initial, parentActive] = await synthetic;
+    assert_false(initial.trusted);
+    assert_false(initial.active);
+    assert_false(parentActive);
+    assert_false(navigator.userActivation.hasBeenActive);
+
+    const physical = report();
+    await test_driver.click(frame);
+    const [click, active] = await physical;
+    assert_true(click.trusted);
+    assert_true(click.active);
+    assert_true(active, "收到子框架的消息时，父页面应已激活");
+    assert_true(navigator.userActivation.hasBeenActive);
+    assert_true(click.pointer);
+    assert_equals(click.pointerType, "mouse");
+    assert_equals(click.clickId, click.downId);
+    assert_equals(click.button, 0);
+}, "脚本点击不产生用户激活，跨站鼠标点击在发送消息前激活祖先并保留指针属性");
+</script>

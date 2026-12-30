@@ -9,6 +9,7 @@ use js::context::JSContext;
 use script_bindings::codegen::GenericBindings::UserActivationBinding::UserActivationMethods;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use servo_base::cross_process_instant::CrossProcessInstant;
+use servo_constellation_traits::{ScriptToConstellationMessage, UserActivationUpdate};
 use time::Duration;
 
 use crate::dom::bindings::reflector::DomGlobal;
@@ -51,9 +52,19 @@ impl UserActivation {
 
         // Step 3.
         // > Extend windows with the active window of each of document's ancestor navigables.
-        // TODO: this would not work for disimilar origin ancestor, since we don't store the document in this script thread.
         for document in LocalAncestorNavigablesIterator::new(DomRoot::from_ref(document)) {
             windows.push(Dom::from_ref(document.window()));
+        }
+
+        // 本地迭代器在遇到第一个远端祖先时停止。在派发事件前排队，保持与 postMessage 的先后顺序。
+        let update = UserActivationUpdate::Notify(CrossProcessInstant::now());
+        if windows
+            .last()
+            .and_then(|window| window.undiscarded_window_proxy())
+            .is_some_and(|proxy| proxy.parent().is_some())
+        {
+            owner_window
+                .send_to_constellation(ScriptToConstellationMessage::UpdateUserActivation(update));
         }
 
         // Step 4.
@@ -67,17 +78,8 @@ impl UserActivation {
 
         // Step 5.
         // > For each window in windows:
-        let current_timestamp = CrossProcessInstant::now();
         for window in windows.iter() {
-            // Step 5.1.
-            // > Set window's last activation timestamp to the current high resolution time.
-            window.set_last_activation_timestamp(UserActivationTimestamp::TimeStamp(
-                current_timestamp,
-            ));
-
-            // Step 5.2.
-            // > Notify the close watcher manager about user activation given window.
-            window.notify_the_close_watcher_manager_about_user_activation();
+            window.apply_user_activation_update(update);
         }
     }
 }

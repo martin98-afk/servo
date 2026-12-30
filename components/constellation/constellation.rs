@@ -172,7 +172,7 @@ use servo_constellation_traits::{
     ServiceWorkerAlgorithm, ServiceWorkerManagerFactory, ServiceWorkerManagerMsg, ServiceWorkerMsg,
     SessionHistoryTraversalRequest, SharedWorkerClientMessage, SharedWorkerConnect,
     SharedWorkerManagerMessage, StructuredSerializedData, TargetSnapshotParams, TraversalDirection,
-    UserContentManagerAction, WindowSizeType, WorkerAnimationFrameTick,
+    UserActivationUpdate, UserContentManagerAction, WindowSizeType, WorkerAnimationFrameTick,
 };
 use servo_url::{Host, ImmutableOrigin, ServoUrl};
 use storage_traits::StorageThreads;
@@ -2036,6 +2036,9 @@ where
                     source_origin,
                     data,
                 );
+            },
+            ScriptToConstellationMessage::UpdateUserActivation(update) => {
+                self.handle_user_activation_update(source_pipeline_id, update);
             },
             ScriptToConstellationMessage::FocusAncestorBrowsingContextsForFocusingSteps(
                 focused_child_browsing_context_id,
@@ -5548,6 +5551,37 @@ where
         );
 
         self.finish_webview_navigation_if_idle(webview_id, true /* aborted */);
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#activation-notification>
+    fn handle_user_activation_update(&mut self, source: PipelineId, update: UserActivationUpdate) {
+        let Some(pipeline) = self.pipelines.get(&source) else {
+            return;
+        };
+        if self.get_activity(source) != DocumentActivity::FullyActive {
+            return;
+        }
+
+        // 目标完全由当前浏览上下文树决定，网页和发送方不能指定任意目标。
+        let targets: Vec<_> = match update {
+            UserActivationUpdate::Notify(_) => self
+                .ancestor_pipelines_of_browsing_context_iter(pipeline.browsing_context_id)
+                .skip_while(|ancestor| Rc::ptr_eq(&ancestor.event_loop, &pipeline.event_loop))
+                .map(|ancestor| ancestor.id)
+                .collect(),
+            UserActivationUpdate::Consume(_) => self
+                .fully_active_browsing_contexts_iter(pipeline.webview_id)
+                .map(|context| context.pipeline_id)
+                .filter(|id| *id != source)
+                .collect(),
+        };
+        for target in targets {
+            self.send_message_to_pipeline(
+                target,
+                ScriptThreadMessage::UpdateUserActivation(target, update),
+                "用户激活目标文档已关闭",
+            );
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#window-post-message-steps>

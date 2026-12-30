@@ -162,6 +162,7 @@ mod from_script {
                     target!("ChangeWorkerAnimationFrameProviderState")
                 },
                 Self::CreateCanvasPaintThread(..) => target!("CreateCanvasPaintThread"),
+                Self::UpdateUserActivation(..) => target!("UpdateUserActivation"),
                 Self::FocusAncestorBrowsingContextsForFocusingSteps(..) => {
                     target!("FocusAncestorBrowsingContextsForFocusingSteps")
                 },
