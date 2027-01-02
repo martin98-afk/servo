@@ -1310,12 +1310,22 @@ impl ScriptThread {
         &self,
         no_gc: &NoGC,
         built_any_display_lists: bool,
+        script_targets: &[PipelineId],
     ) {
         let mut needs_rendering_update = false;
+        let mut dirty_local_script = false;
         let mut running_animations = false;
-        for (_, document) in self.documents.borrow().iter() {
-            if !needs_rendering_update {
-                needs_rendering_update = document.needs_rendering_update(no_gc);
+        for (id, document) in self.documents.borrow().iter() {
+            let script_target = !dirty_local_script && script_targets.contains(&id);
+            if (!needs_rendering_update || script_target) && document.needs_rendering_update(no_gc)
+            {
+                needs_rendering_update = true;
+                if script_target
+                    && !document.window().throttled()
+                    && document.url().scheme() == "file"
+                {
+                    dirty_local_script = true;
+                }
             }
             if !running_animations {
                 running_animations = document.is_fully_active() &&
@@ -1347,9 +1357,11 @@ impl ScriptThread {
         // not changing the DOM. In the later case we can wait a bit longer
         // until the next "update the rendering" call as it's more efficient to
         // slow down rAFs that don't change the DOM.
-        //
-        // TODO: Should either of these delays be reduced to also reduce update latency?
-        let animation_delay = if running_animations && !needs_rendering_update {
+        let animation_delay = if dirty_local_script && !running_animations {
+            // Windows 粗粒度计时下 20 ms 常跨两个时钟周期。可见本地页的宿主
+            // 脚本按默认绘制时钟合并，仍只排一个回调，不抢占动画或强制布局。
+            Duration::from_millis(1000 / 120)
+        } else if running_animations && !needs_rendering_update {
             // 30 milliseconds (33 FPS) is used here as the rendering isn't changing
             // so it isn't a problem to slow down rAF callback calls. In addition, this allows
             // renderer-based ticks to arrive first.
@@ -1449,7 +1461,17 @@ impl ScriptThread {
         }
 
         debug!("Processing {} messages", sequential.len());
+        let mut script_targets = SmallVec::<[PipelineId; 1]>::new();
         for message in sequential.drain(..) {
+            if cfg!(windows)
+                && let MixedMessage::FromConstellation(
+                    ScriptThreadMessage::RunJavaScriptBatch(id, _)
+                    | ScriptThreadMessage::EvaluateJavaScript(_, id, _, _),
+                ) = &message
+                && !script_targets.contains(id)
+            {
+                script_targets.push(*id);
+            }
             let result = match message
                 .pipeline_id()
                 .and_then(|id| self.documents.borrow().find_global(id))
@@ -1485,6 +1507,7 @@ impl ScriptThread {
         self.maybe_schedule_rendering_opportunity_after_ipc_message(
             cx.no_gc(),
             built_any_display_lists,
+            &script_targets,
         );
 
         ControlFlow::Continue(())
